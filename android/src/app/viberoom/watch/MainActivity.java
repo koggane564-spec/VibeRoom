@@ -113,8 +113,12 @@ public class MainActivity extends Activity {
         });
 
         if (saved == null) {
-            // First launch: let the user review the server address and start.
-            showWelcome();
+            // First launch: connect to the bundled server address automatically.
+            if (defaultUrl != null) {
+                saveAndLoad(defaultUrl);
+            } else {
+                showWelcome();
+            }
         } else {
             String normalized = normalizeServerUrl(saved);
             if (normalized == null) showWelcome();

@@ -18,6 +18,7 @@ import {
   MessageCircle,
   Plus,
   RefreshCw,
+  Trophy,
   Users,
   WifiOff,
   X,
@@ -32,6 +33,7 @@ import { VideoLoader } from '@/components/room/video-loader';
 import { SOURCE_STYLE, sourceLabel } from '@/lib/platforms';
 import { connectSocket, getSocket, type AppSocket } from '@/lib/socket-client';
 import { useVoiceChat } from '@/lib/use-voice-chat';
+import { useAchievements } from '@/lib/use-achievements';
 import { cn, copyText, loadNickname, saveNickname } from '@/lib/utils';
 import type { ActionAck, ChatMessage, JoinAck, RoomState } from '@/lib/types';
 
@@ -93,6 +95,9 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
   const [voiceUsers, setVoiceUsers] = useState<string[]>([]);
   const [typingUsers, setTypingUsers] = useState<string[]>([]);
   const [floatingReactions, setFloatingReactions] = useState<{ id: string; emoji: string }[]>([]);
+  const [achOpen, setAchOpen] = useState(false);
+  const [chatPinned, setChatPinned] = useState(false);
+  const achievements = useAchievements();
 
   const voice = useVoiceChat(socketRef.current, selfId, voiceUsers);
   const seenMessagesRef = useRef<number | null>(null);
@@ -454,6 +459,77 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     seenMessagesRef.current = messageCount;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messageCount, chatOpen]);
+
+  // ---------------------------------------------------------------------
+  // Achievements
+  // ---------------------------------------------------------------------
+
+  const videosSeenRef = useRef(0);
+  const minutesRef = useRef(0);
+
+  useEffect(() => {
+    if (status !== 'joined' || !room || !selfId) return;
+    achievements.unlock('first_join');
+    if (room.hostId === selfId) achievements.unlock('host');
+    const hour = new Date().getHours();
+    if (hour >= 22 || hour < 5) achievements.unlock('night_owl');
+    try {
+      if (window.localStorage.getItem('viberoom_visited')) {
+        achievements.unlock('returning');
+      } else {
+        window.localStorage.setItem('viberoom_visited', '1');
+      }
+    } catch {
+      // ignore
+    }
+    if (room.users.length >= 5) achievements.unlock('crowd');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, room?.hostId, selfId, room?.users.length]);
+
+  useEffect(() => {
+    if (!room || !selfId) return;
+    const selfMessages = room.messages.filter((m) => m.userId === selfId);
+    if (selfMessages.length >= 1) achievements.unlock('first_message');
+    if (selfMessages.length >= 10) achievements.unlock('chatterbox');
+    if (selfMessages.some((m) => m.imageUrl)) achievements.unlock('photographer');
+    let selfReactions = 0;
+    room.messages.forEach((m) => {
+      Object.values(m.reactions || {}).forEach((users) => {
+        if (users.includes(selfId)) selfReactions += 1;
+      });
+    });
+    if (selfReactions >= 5) achievements.unlock('reactor');
+    if (room.users.length >= 5) achievements.unlock('crowd');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.messages.length, selfId]);
+
+  useEffect(() => {
+    if (voice.enabled) achievements.unlock('voice_chat');
+  }, [voice.enabled, achievements]);
+
+  useEffect(() => {
+    if (!room?.video) return;
+    videosSeenRef.current += 1;
+    if (videosSeenRef.current >= 3) achievements.unlock('binge');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.video?.id]);
+
+  useEffect(() => {
+    if (status !== 'joined') return;
+    const timer = window.setInterval(() => {
+      minutesRef.current += 1;
+      if (minutesRef.current >= 30) achievements.unlock('marathon');
+      if (achievements.unlocked.length + (achievements.isUnlocked('explorer') ? 0 : 0) >= 6) {
+        achievements.unlock('explorer');
+      }
+    }, 60_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
+
+  useEffect(() => {
+    if (achievements.unlocked.length >= 6) achievements.unlock('explorer');
+  }, [achievements.unlocked.length, achievements]);
 
   // ---------------------------------------------------------------------
   // User actions
@@ -832,6 +908,16 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               {voiceUsers.length > 0 && <span className="tabular-nums">{voiceUsers.length}</span>}
             </button>
             {voice.error && <span className="hidden text-[10px] text-rose-300 sm:inline">{voice.error}</span>}
+            <button
+              type="button"
+              onClick={() => setAchOpen(true)}
+              title="Достижения"
+              aria-label="Открыть достижения"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 text-xs text-white/65 transition-colors hover:bg-white/[0.08]"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              <span className="tabular-nums">{achievements.unlocked.length}/{achievements.achievements.length}</span>
+            </button>
             <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 text-xs text-white/65">
               <Users className="h-3.5 w-3.5" />
               {room.users.length}
@@ -962,7 +1048,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
         </section>
 
         {/* Floating chat: a bottom sheet on phones, a side panel on big screens */}
-        {chatOpen && (
+        {chatOpen && !chatPinned && (
           <aside className="fixed inset-x-2 bottom-2 z-[60] h-[46dvh] min-w-0 sm:inset-x-auto sm:right-4 sm:w-[360px] sm:h-[68dvh] lg:sticky lg:z-auto lg:top-[80px] lg:h-[calc(100dvh-104px)] lg:w-full">
             <ChatPanel
               messages={room.messages}
@@ -973,9 +1059,29 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               onReact={reactToMessage}
               onTyping={sendTyping}
               onClose={() => setChatOpen(false)}
+              onPin={() => setChatPinned(true)}
               className="h-full"
             />
           </aside>
+        )}
+
+        {/* Pinned chat: small floating window over the video */}
+        {chatPinned && (
+          <div className="fixed bottom-4 right-4 z-[70] h-[52dvh] w-[340px] max-w-[calc(100vw-2rem)]">
+            <ChatPanel
+              messages={room.messages}
+              selfId={selfId}
+              connected={connected}
+              typingUsers={typingUsers}
+              onSend={sendChat}
+              onReact={reactToMessage}
+              onTyping={sendTyping}
+              onClose={() => setChatPinned(false)}
+              pinned
+              onUnpin={() => setChatPinned(false)}
+              className="h-full"
+            />
+          </div>
         )}
       </main>
 
@@ -1003,6 +1109,52 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
           }} />
         ))}
       </div>
+
+      {achOpen && (
+        <div
+          className="fixed inset-0 z-[80] flex items-end justify-center bg-black/70 p-3 backdrop-blur-sm sm:items-center"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setAchOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0d0d16] p-4 text-white shadow-card sm:p-5">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Достижения</h2>
+              <button
+                type="button"
+                onClick={() => setAchOpen(false)}
+                aria-label="Закрыть"
+                className="grid h-8 w-8 place-items-center rounded-lg text-white/60 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mb-3 text-xs text-white/45">
+              Открыто {achievements.unlocked.length} из {achievements.achievements.length}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {achievements.achievements.map((ach) => {
+                const done = achievements.isUnlocked(ach.id);
+                return (
+                  <div
+                    key={ach.id}
+                    className={cn(
+                      'rounded-xl border p-2.5',
+                      done ? 'border-fuchsia-400/30 bg-fuchsia-500/10' : 'border-white/10 bg-white/[0.03] opacity-60',
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-xl">{ach.emoji}</span>
+                      <span className="text-xs font-semibold">{ach.title}</span>
+                    </div>
+                    <p className="mt-1 text-[10px] leading-snug text-white/45">{ach.description}</p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {addOpen && (
         <div
