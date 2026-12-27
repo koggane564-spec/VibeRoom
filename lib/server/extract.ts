@@ -510,47 +510,12 @@ function youtubeItem(videoId: string, title: string, author: string | null, dura
 
 async function extractYouTubeSingle(rawUrl: string, videoId: string): Promise<VideoInfo> {
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  // Play YouTube through our own proxy/player, without YouTube's iframe UI.
+  // YouTube must play only through our own player/proxy, never through YouTube's UI.
   try {
     return await extractYtdlpDirect(watchUrl, 'youtube', 35_000);
-  } catch {
-    // Fall back to the official embed if direct extraction is unavailable.
+  } catch (error) {
+    throw toExtractError(error);
   }
-  const oembed = await fetchJson(
-    `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
-    7000,
-  );
-  let title = cleanTitle(oembed?.title, '');
-  let author: string | null = typeof oembed?.author_name === 'string' ? oembed.author_name : null;
-  let thumbnail: string | null = typeof oembed?.thumbnail_url === 'string' ? oembed.thumbnail_url : null;
-  let duration: number | null = num(oembed?.duration);
-
-  // Fallback metadata via yt-dlp when oEmbed is unavailable. Even if this
-  // fails, the official embed generally still plays.
-  if (!title || !thumbnail) {
-    try {
-      const info = (await runYtdlp(watchUrl, { extraArgs: ['--no-playlist'], timeoutMs: 20_000 })) as YtInfo;
-      title = title || cleanTitle(info.title, '');
-      author = author || (typeof info.uploader === 'string' ? info.uploader : null);
-      thumbnail = thumbnail || pickThumbnail(info);
-      duration = duration ?? num(info.duration);
-    } catch {
-      // ignore: embed fallback below
-    }
-  }
-
-  return makeVideo({
-    webpageUrl: rawUrl,
-    source: 'youtube',
-    kind: 'embed',
-    player: 'youtube',
-    playerUrl: watchUrl,
-    title: title || 'Видео на YouTube',
-    author,
-    thumbnail: thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-    duration,
-    controllable: true,
-  });
 }
 
 async function extractYouTubePlaylist(
@@ -588,18 +553,27 @@ async function extractYouTubePlaylist(
       items.push(youtubeItem(id, cleanTitle(entry.title, 'Видео на YouTube'), author, num(entry.duration)));
     }
     if (items.length) {
-      // Prefer our own player for the first item too, so no YouTube UI appears.
-      try {
-        const directFirst = await extractYtdlpDirect(items[0].webpageUrl, 'youtube', 35_000);
-        items[0] = { ...directFirst, id: items[0].id };
-      } catch {
-        // Keep the embed fallback if direct extraction fails.
+      // Prefer our own player for the first available item, so no YouTube UI appears.
+      let directFirst: VideoInfo | null = null;
+      let firstIndex = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        try {
+          directFirst = await extractYtdlpDirect(items[i].webpageUrl, 'youtube', 35_000);
+          firstIndex = i;
+          break;
+        } catch {
+          // Try the next item.
+        }
       }
+      if (!directFirst) {
+        throw new ExtractError('Не удалось получить видео из плейлиста YouTube.', 'EXTRACT_FAILED', 422);
+      }
+      items[firstIndex] = { ...directFirst, id: items[firstIndex].id };
       return {
-        ...items[0],
+        ...items[firstIndex],
         webpageUrl: rawUrl,
         playlist: items,
-        playlistIndex: 0,
+        playlistIndex: firstIndex,
         playlistTitle: cleanTitle(info?.title, 'Плейлист YouTube'),
       };
     }
