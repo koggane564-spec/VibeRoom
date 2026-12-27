@@ -643,7 +643,6 @@ export function ChatPanel({ messages, selfId, connected, typingUsers = [], onSen
             ref={fileInputRef}
             type="file"
             accept="image/*"
-            capture="environment"
             className="hidden"
             onChange={handleFilePick}
           />

@@ -510,6 +510,12 @@ function youtubeItem(videoId: string, title: string, author: string | null, dura
 
 async function extractYouTubeSingle(rawUrl: string, videoId: string): Promise<VideoInfo> {
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  // Play YouTube through our own proxy/player, without YouTube's iframe UI.
+  try {
+    return await extractYtdlpDirect(watchUrl, 'youtube', 35_000);
+  } catch {
+    // Fall back to the official embed if direct extraction is unavailable.
+  }
   const oembed = await fetchJson(
     `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
     7000,
@@ -582,6 +588,13 @@ async function extractYouTubePlaylist(
       items.push(youtubeItem(id, cleanTitle(entry.title, 'Видео на YouTube'), author, num(entry.duration)));
     }
     if (items.length) {
+      // Prefer our own player for the first item too, so no YouTube UI appears.
+      try {
+        const directFirst = await extractYtdlpDirect(items[0].webpageUrl, 'youtube', 35_000);
+        items[0] = { ...directFirst, id: items[0].id };
+      } catch {
+        // Keep the embed fallback if direct extraction fails.
+      }
       return {
         ...items[0],
         webpageUrl: rawUrl,
