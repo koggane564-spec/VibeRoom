@@ -99,7 +99,8 @@ export function ChatPanel({ messages, selfId, connected, typingUsers = [], onSen
   }
 
   async function submit(textValue: string, options?: { replyToId?: string; forwardId?: string; imageUrl?: string }): Promise<boolean> {
-    if (sending || !connected || !textValue) return false;
+    if (sending || !connected) return false;
+    if (!textValue && !options?.imageUrl) return false;
     setSending(true);
     try {
       const result = await onSend(textValue, options);
