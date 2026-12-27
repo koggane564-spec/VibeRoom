@@ -88,6 +88,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
   const [chatOpen, setChatOpen] = useState(false);
   const [unread, setUnread] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
+  const [syncSignal, setSyncSignal] = useState(0);
   const seenMessagesRef = useRef<number | null>(null);
 
   // ---------------------------------------------------------------------
@@ -141,16 +142,18 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     });
   }
 
-  async function joinWithName(rawName: string) {
+  // `silent` keeps the room on screen: used when the connection comes back and the
+  // old session has expired, so the video keeps playing instead of restarting.
+  async function joinWithName(rawName: string, silent = false) {
     const name = rawName.trim().slice(0, 20);
     if (!name) {
       setGateError('Введите имя — его увидят другие участники.');
-      setStatus('gate');
+      if (!silent) setStatus('gate');
       return;
     }
     saveNickname(name);
     setGateError('');
-    setStatus('joining');
+    if (!silent) setStatus('joining');
     initializedRef.current = true;
     try {
       const s = await connectSocket(10_000);
@@ -168,9 +171,14 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
         handleFatal(res);
       } else {
         setGateError(res.error);
-        setStatus('gate');
+        if (!silent) setStatus('gate');
       }
     } catch (error) {
+      if (silent) {
+        // Keep the room view; the next "connect" event will try again.
+        setConnected(false);
+        return;
+      }
       initializedRef.current = false;
       setOfflineError(error instanceof Error ? error.message : 'Не удалось подключиться к серверу.');
       setStatus('offline');
@@ -230,19 +238,28 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
       const res = await emitRejoin(token);
       if (res.ok) {
         applyJoin(res);
+        // Ask the player to re-check its position against the shared timeline once.
+        setSyncSignal((value) => value + 1);
         return;
       }
       if (res.code === 'INVALID_TOKEN') {
+        // The old session expired while we were offline. Join again with the same name
+        // but keep the room and the player mounted so playback continues.
         tokenRef.current = null;
-        joinedRef.current = false;
-        setRoom(null);
-        initializedRef.current = false;
         try {
           window.sessionStorage.removeItem(sessionKey);
         } catch {
           // ignore
         }
-        await bootstrap();
+        const savedName = loadNickname();
+        if (savedName) {
+          await joinWithName(savedName, true);
+        } else {
+          joinedRef.current = false;
+          setRoom(null);
+          initializedRef.current = false;
+          await bootstrap();
+        }
         return;
       }
       if (res.code === 'ROOM_NOT_FOUND') {
@@ -315,8 +332,15 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
         return { ...prev, messages };
       });
     };
-    const onRoomError = (payload: { message: string }) => {
-      if (payload.message.toLowerCase().includes('другой вкладке')) {
+    const onChatUpdate = (message: ChatMessage) => {
+      setRoom((prev) => {
+        if (!prev) return prev;
+        if (!prev.messages.some((item) => item.id === message.id)) return prev;
+        return { ...prev, messages: prev.messages.map((item) => (item.id === message.id ? message : item)) };
+      });
+    };
+    const onRoomError = (payload: { message: string; code?: string }) => {
+      if (payload.code === 'DUPLICATE_TAB' || payload.message.toLowerCase().includes('другой вкладке')) {
         joinedRef.current = false;
         setRoom(null);
         setFatal({ message: payload.message, code: 'DUPLICATE_TAB' });
@@ -333,6 +357,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     s.on('room:video', onVideo);
     s.on('room:playback', onPlayback);
     s.on('room:chat', onChat);
+    s.on('room:chat:update', onChatUpdate);
     s.on('room:error', onRoomError);
 
     setConnected(s.connected);
@@ -350,6 +375,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
       s.off('room:video', onVideo);
       s.off('room:playback', onPlayback);
       s.off('room:chat', onChat);
+      s.off('room:chat:update', onChatUpdate);
       s.off('room:error', onRoomError);
       try {
         s.disconnect();
@@ -428,16 +454,25 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     });
   }
 
-  async function sendChat(text: string): Promise<ActionAck> {
+  async function sendChat(text: string, options?: { replyToId?: string; forwardId?: string }): Promise<ActionAck> {
     const s = socketRef.current;
     if (!s || !s.connected) return { ok: false, error: 'Нет соединения с сервером.' };
     return new Promise((resolve) => {
       const timer = window.setTimeout(() => resolve({ ok: false, error: 'Сервер не ответил. Попробуйте ещё раз.' }), 8000);
-      s.emit('chat:send', { text }, (res) => {
+      s.emit('chat:send', { text, ...options }, (res) => {
         window.clearTimeout(timer);
         resolve(res);
       });
     });
+  }
+
+  function reactToMessage(messageId: string, emoji: string) {
+    const s = socketRef.current;
+    if (!s || !s.connected) {
+      toast.error('Нет соединения с сервером.');
+      return;
+    }
+    s.emit('chat:react', { messageId, emoji });
   }
 
   async function handleCopyCode() {
@@ -760,6 +795,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               clockOffset={clockOffset}
               isHost={isHost}
               hostOnline={hostOnline}
+              syncSignal={syncSignal}
             />
           ) : (
             <div className="relative flex min-h-[340px] flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-[radial-gradient(120%_120%_at_15%_0%,#1c1238_0%,#0d0a19_48%,#210d1d_100%)] p-5 text-center shadow-card sm:min-h-[420px] sm:p-8">
@@ -847,6 +883,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               selfId={selfId}
               connected={connected}
               onSend={sendChat}
+              onReact={reactToMessage}
               onClose={() => setChatOpen(false)}
               className="h-full"
             />

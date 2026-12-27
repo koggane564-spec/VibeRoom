@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
-import { Loader2, MessageCircle, Send, X } from 'lucide-react';
+import { Forward, Loader2, MessageCircle, Reply, Send, Smile, SmilePlus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
@@ -12,9 +12,35 @@ interface ChatPanelProps {
   messages: ChatMessage[];
   selfId: string | null;
   connected: boolean;
-  onSend: (text: string) => Promise<ActionAck>;
+  onSend: (text: string, options?: { replyToId?: string; forwardId?: string }) => Promise<ActionAck>;
+  onReact?: (messageId: string, emoji: string) => void;
   onClose?: () => void;
   className?: string;
+}
+
+const REACTIONS = ['❤️', '😂', '😮', '😢', '🔥', '👏', '👍', '🤔', '💀', '🎉'];
+const EMOJI_GROUPS: { title: string; items: string[] }[] = [
+  {
+    title: 'Смайлики',
+    items: ['😀', '😁', '😂', '🤣', '😊', '😍', '😘', '😎', '🤩', '🥳', '😏', '😴', '😭', '😱', '😡', '🤯', '🥺', '🤗', '🤔', '😅'],
+  },
+  {
+    title: 'Жесты',
+    items: ['👍', '👎', '👏', '🙌', '🙏', '🤝', '💪', '✌️', '🤞', '👌', '🫡', '🫶', '👋', '🤙', '☝️', '✋'],
+  },
+  {
+    title: 'Огонь и праздник',
+    items: ['🔥', '❤️', '💔', '💯', '✨', '⭐', '🎉', '🎊', '🎁', '🏆', '💀', '👻', '🤖', '🍿', '🎬', '🚀'],
+  },
+  {
+    title: 'Разное',
+    items: ['🍕', '🍔', '🍿', '☕', '🍺', '🎮', '🎧', '🎵', '🐱', '🐶', '🦊', '🐸', '🌙', '☀️', '⚡', '💤'],
+  },
+];
+
+interface ActionMenuState {
+  id: string;
+  mode: 'react' | 'actions';
 }
 
 function formatClock(ms: number): string {
@@ -25,10 +51,24 @@ function formatClock(ms: number): string {
   }
 }
 
-export function ChatPanel({ messages, selfId, connected, onSend, onClose, className }: ChatPanelProps) {
+function emojiOnly(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 12) return false;
+  try {
+    return /^(\p{Extended_Pictographic}|\p{Emoji_Component}|\u200d|\ufe0f|\s){1,12}$/u.test(trimmed);
+  } catch {
+    return false;
+  }
+}
+
+export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClose, className }: ChatPanelProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [menu, setMenu] = useState<ActionMenuState | null>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
 
   useEffect(() => {
@@ -43,29 +83,79 @@ export function ChatPanel({ messages, selfId, connected, onSend, onClose, classN
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
   }
 
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
-    const value = text.trim();
-    if (!value || sending || !connected) return;
+  function scrollToBottomSoon() {
+    window.setTimeout(() => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }, 30);
+  }
+
+  async function submit(textValue: string, options?: { replyToId?: string; forwardId?: string }): Promise<boolean> {
+    if (sending || !connected || !textValue) return false;
     setSending(true);
     try {
-      const result = await onSend(value);
-      if (result.ok) {
-        setText('');
-        stickRef.current = true;
-        window.setTimeout(() => {
-          const el = scrollRef.current;
-          if (el) el.scrollTop = el.scrollHeight;
-        }, 30);
-      } else {
+      const result = await onSend(textValue, options);
+      if (!result.ok) {
         toast.error(result.error || 'Не удалось отправить сообщение.');
+        return false;
       }
+      stickRef.current = true;
+      scrollToBottomSoon();
+      return true;
     } catch {
       toast.error('Не удалось отправить сообщение. Проверьте соединение.');
+      return false;
     } finally {
       setSending(false);
     }
   }
+
+  async function handleFormSubmit(event: FormEvent) {
+    event.preventDefault();
+    const value = text.trim();
+    if (!value) return;
+    const ok = await submit(value, replyTo ? { replyToId: replyTo.id } : undefined);
+    if (ok) {
+      setText('');
+      setReplyTo(null);
+      setEmojiOpen(false);
+    }
+  }
+
+  async function handleForward(message: ChatMessage) {
+    setMenu(null);
+    if (!connected || sending) {
+      toast.error('Нет соединения с сервером.');
+      return;
+    }
+    const ok = await submit(message.text, { forwardId: message.id });
+    if (ok) toast.success('Сообщение переслано');
+  }
+
+  function startReply(message: ChatMessage) {
+    setMenu(null);
+    setReplyTo(message);
+    window.setTimeout(() => inputRef.current?.focus(), 30);
+  }
+
+  function handleReact(messageId: string, emoji: string) {
+    setMenu(null);
+    if (!connected) {
+      toast.error('Нет соединения с сервером.');
+      return;
+    }
+    onReact?.(messageId, emoji);
+  }
+
+  function insertEmoji(emoji: string) {
+    setText((value) => {
+      const next = `${value}${emoji}`;
+      return next.length > 400 ? value : next;
+    });
+    window.setTimeout(() => inputRef.current?.focus(), 20);
+  }
+
+  const replyPreview = replyTo ? messages.find((item) => item.id === replyTo.id) || replyTo : null;
 
   return (
     <section
@@ -97,7 +187,14 @@ export function ChatPanel({ messages, selfId, connected, onSend, onClose, classN
         </div>
       </div>
 
-      <div ref={scrollRef} onScroll={handleScroll} className="chat-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-3.5">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onClick={() => {
+          if (menu) setMenu(null);
+        }}
+        className="chat-scroll min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-3.5"
+      >
         {messages.length === 0 && (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-center">
             <span className="grid h-11 w-11 place-items-center rounded-2xl bg-white/[0.04] text-white/30">
@@ -123,8 +220,12 @@ export function ChatPanel({ messages, selfId, connected, onSend, onClose, classN
           }
           const own = Boolean(selfId && message.userId === selfId);
           const initial = (message.name?.trim()[0] || '?').toUpperCase();
+          const reactions = Object.entries(message.reactions || {}).filter(([, users]) => users.length > 0);
+          const big = emojiOnly(message.text);
+          const menuOpen = menu?.id === message.id;
+
           return (
-            <div key={message.id} className={cn('flex gap-2', own && 'flex-row-reverse')}>
+            <div key={message.id} data-message-id={message.id} className={cn('group flex gap-2', own && 'flex-row-reverse')}>
               {!own && (
                 <span
                   className="mt-4 grid h-6 w-6 shrink-0 place-items-center rounded-full text-[10px] font-bold text-white"
@@ -142,45 +243,216 @@ export function ChatPanel({ messages, selfId, connected, onSend, onClose, classN
                     <span className="shrink-0 text-[10px] text-white/25">{formatClock(message.at)}</span>
                   </div>
                 )}
+
                 <div
                   className={cn(
-                    'inline-block whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-left text-[13px] leading-relaxed',
+                    'inline-block max-w-full whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-left text-[13px] leading-relaxed',
+                    big && 'px-2.5 py-1 text-[26px] leading-tight',
                     own
                       ? 'rounded-tr-md bg-gradient-to-br from-violet-600 to-fuchsia-600 text-white'
                       : 'rounded-tl-md bg-white/[0.07] text-white/85',
                   )}
                 >
+                  {message.forwardedFrom && (
+                    <span
+                      className={cn(
+                        'mb-1 flex items-center gap-1 text-[10px] font-medium',
+                        own ? 'text-white/70' : 'text-white/45',
+                      )}
+                    >
+                      <Forward className="h-3 w-3" />
+                      Переслано от {message.forwardedFrom}
+                    </span>
+                  )}
+                  {message.replyTo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = scrollRef.current?.querySelector(`[data-message-id="${message.replyTo?.id}"]`);
+                        target?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                      }}
+                      className={cn(
+                        'mb-1.5 block w-full min-w-[140px] rounded-lg border-l-2 px-2 py-1 text-left text-[11px] leading-snug',
+                        own ? 'border-white/60 bg-black/15 text-white/80' : 'border-violet-400/70 bg-black/20 text-white/60',
+                      )}
+                    >
+                      <span className="block truncate text-[10px] font-semibold opacity-80">{message.replyTo.name}</span>
+                      <span className="line-clamp-2 block break-words text-[11px] opacity-80">{message.replyTo.text}</span>
+                    </button>
+                  )}
                   {message.text}
                 </div>
-                {own && <span className="mt-0.5 text-[10px] text-white/25">{formatClock(message.at)}</span>}
+
+                {/* Reactions on the message */}
+                {reactions.length > 0 && (
+                  <div className={cn('mt-1 flex flex-wrap gap-1', own && 'justify-end')}>
+                    {reactions.map(([emoji, users]) => {
+                      const mine = Boolean(selfId && users.includes(selfId));
+                      return (
+                        <button
+                          key={emoji}
+                          type="button"
+                          onClick={() => handleReact(message.id, emoji)}
+                          title={mine ? 'Убрать реакцию' : 'Поставить реакцию'}
+                          className={cn(
+                            'inline-flex h-6 items-center gap-1 rounded-full border px-1.5 text-[12px] transition-colors',
+                            mine
+                              ? 'border-fuchsia-400/60 bg-fuchsia-500/25 text-white'
+                              : 'border-white/10 bg-white/[0.06] text-white/70 hover:bg-white/[0.12]',
+                          )}
+                        >
+                          <span>{emoji}</span>
+                          <span className="text-[10px] font-semibold tabular-nums">{users.length}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Message toolbar: reply / forward / react */}
+                <div
+                  className={cn(
+                    'mt-0.5 flex items-center gap-0.5 transition-opacity',
+                    menuOpen ? 'opacity-100' : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100',
+                    own && 'flex-row-reverse',
+                  )}
+                >
+                  {own && <span className="mr-1 text-[10px] text-white/25">{formatClock(message.at)}</span>}
+                  <button
+                    type="button"
+                    onClick={() => setMenu(menuOpen && menu?.mode === 'react' ? null : { id: message.id, mode: 'react' })}
+                    aria-label="Поставить реакцию"
+                    title="Реакция"
+                    className="grid h-6 w-6 place-items-center rounded-md text-white/40 transition-colors hover:bg-white/10 hover:text-fuchsia-200"
+                  >
+                    <SmilePlus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startReply(message)}
+                    aria-label="Ответить на сообщение"
+                    title="Ответить"
+                    className="grid h-6 w-6 place-items-center rounded-md text-white/40 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Reply className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleForward(message)}
+                    aria-label="Переслать сообщение"
+                    title="Переслать"
+                    className="grid h-6 w-6 place-items-center rounded-md text-white/40 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Forward className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {menuOpen && menu?.mode === 'react' && (
+                  <div
+                    className={cn(
+                      'mt-1 flex flex-wrap gap-0.5 rounded-2xl border border-white/10 bg-[#15151f] p-1 shadow-lg',
+                      own && 'justify-end',
+                    )}
+                  >
+                    {REACTIONS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => handleReact(message.id, emoji)}
+                        aria-label={`Реакция ${emoji}`}
+                        className="grid h-8 w-8 place-items-center rounded-xl text-[18px] transition-transform hover:scale-110 hover:bg-white/10 active:scale-95"
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           );
         })}
+        {/* Spacer so the last message's toolbar is not hidden under the input */}
+        <div data-message-id="" className="h-1" />
       </div>
 
-      <form onSubmit={handleSubmit} className="flex shrink-0 items-center gap-2 border-t border-white/[0.06] p-3">
-        <Input
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-          placeholder={connected ? 'Сообщение…' : 'Нет соединения…'}
-          maxLength={400}
-          disabled={!connected}
-          autoComplete="off"
-          enterKeyHint="send"
-          aria-label="Сообщение в чат"
-          className="h-10 border-white/[0.08] bg-white/[0.04] text-[13px]"
-        />
-        <Button
-          type="submit"
-          variant="brand"
-          size="icon"
-          disabled={!connected || sending || !text.trim()}
-          aria-label="Отправить сообщение"
-          className="h-10 w-10 shrink-0 rounded-xl"
-        >
-          {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-        </Button>
+      <form onSubmit={handleFormSubmit} className="relative shrink-0 border-t border-white/[0.06] p-3">
+        {replyPreview && (
+          <div className="mb-2 flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-white/60">
+            <Reply className="h-3.5 w-3.5 shrink-0 text-fuchsia-300" />
+            <div className="min-w-0 flex-1">
+              <span className="block truncate text-[10px] font-semibold text-white/75">Ответ для {replyPreview.name || 'Гостя'}</span>
+              <span className="block truncate text-[11px] text-white/45">{replyPreview.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyTo(null)}
+              aria-label="Убрать ответ"
+              className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-white/50 hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {emojiOpen && (
+          <div className="absolute bottom-full left-2 right-2 z-20 mb-1 max-h-[260px] overflow-y-auto rounded-2xl border border-white/10 bg-[#12121c]/98 p-2.5 shadow-[0_20px_50px_-12px_rgba(0,0,0,0.9)] backdrop-blur-xl">
+            {EMOJI_GROUPS.map((group) => (
+              <div key={group.title} className="mb-2 last:mb-0">
+                <p className="mb-1 px-0.5 text-[10px] font-medium uppercase tracking-wider text-white/30">{group.title}</p>
+                <div className="grid grid-cols-8 gap-0.5 sm:grid-cols-10">
+                  {group.items.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => insertEmoji(emoji)}
+                      aria-label={`Смайлик ${emoji}`}
+                      className="grid h-8 place-items-center rounded-lg text-[19px] transition-transform hover:scale-110 hover:bg-white/10 active:scale-95"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setEmojiOpen((value) => !value)}
+            aria-label="Смайлики"
+            title="Смайлики"
+            className={cn(
+              'grid h-10 w-9 shrink-0 place-items-center rounded-xl transition-colors',
+              emojiOpen ? 'bg-fuchsia-500/20 text-fuchsia-200' : 'text-white/50 hover:bg-white/10 hover:text-white',
+            )}
+          >
+            <Smile className="h-5 w-5" />
+          </button>
+          <Input
+            ref={inputRef}
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            placeholder={connected ? (replyTo ? 'Ваш ответ…' : 'Сообщение…') : 'Нет соединения…'}
+            maxLength={400}
+            disabled={!connected}
+            autoComplete="off"
+            enterKeyHint="send"
+            aria-label="Сообщение в чат"
+            className="h-10 min-w-0 flex-1 border-white/[0.08] bg-white/[0.04] text-[13px]"
+          />
+          <Button
+            type="submit"
+            variant="brand"
+            size="icon"
+            disabled={!connected || sending || !text.trim()}
+            aria-label="Отправить сообщение"
+            className="h-10 w-10 shrink-0 rounded-xl"
+          >
+            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+          </Button>
+        </div>
       </form>
     </section>
   );

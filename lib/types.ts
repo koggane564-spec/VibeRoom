@@ -61,6 +61,12 @@ export interface PublicUser {
   joinedAt: number;
 }
 
+export interface ChatReplyRef {
+  id: string;
+  name: string;
+  text: string;
+}
+
 export interface ChatMessage {
   id: string;
   kind: 'user' | 'system';
@@ -69,6 +75,12 @@ export interface ChatMessage {
   color?: string;
   text: string;
   at: number;
+  /** Quoted message the author replied to. */
+  replyTo?: ChatReplyRef;
+  /** Name of the author when the message was forwarded. */
+  forwardedFrom?: string;
+  /** Emoji → ids of members who reacted. */
+  reactions?: Record<string, string[]>;
 }
 
 export interface RoomState {
@@ -92,7 +104,8 @@ export interface ServerToClientEvents {
   'room:video': (payload: { video: VideoInfo; playback: PlaybackState; serverTime: number }) => void;
   'room:playback': (payload: { playback: PlaybackState; serverTime: number }) => void;
   'room:chat': (message: ChatMessage) => void;
-  'room:error': (payload: { message: string }) => void;
+  'room:chat:update': (message: ChatMessage) => void;
+  'room:error': (payload: { message: string; code?: string }) => void;
 }
 
 export interface ClientToServerEvents {
@@ -107,7 +120,11 @@ export interface ClientToServerEvents {
   'player:seek': (payload: { position: number }, ack?: (res: ActionAck) => void) => void;
   'player:ended': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
   'player:reload': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
-  'chat:send': (payload: { text: string }, ack: (res: ActionAck) => void) => void;
+  'chat:send': (
+    payload: { text: string; replyToId?: string; forwardId?: string },
+    ack: (res: ActionAck) => void,
+  ) => void;
+  'chat:react': (payload: { messageId: string; emoji: string }, ack?: (res: ActionAck) => void) => void;
 }
 
 export interface SocketData {

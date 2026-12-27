@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import dynamic from 'next/dynamic';
 import {
   AlertCircle,
@@ -28,6 +28,8 @@ interface PlayerStageProps {
   clockOffset: number;
   isHost: boolean;
   hostOnline: boolean;
+  /** Incremented by the room after a reconnect, so the player re-syncs once. */
+  syncSignal?: number;
 }
 
 function clampToDuration(value: number, duration: number | null | undefined): number {
@@ -43,7 +45,7 @@ function resolveEmbedSrc(url: string | undefined, hostname: string): string {
   return url.replace(/__PARENT__/g, encodeURIComponent(hostname || 'localhost'));
 }
 
-export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }: PlayerStageProps) {
+export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, syncSignal = 0 }: PlayerStageProps) {
   const socket = getSocket();
   const isLive = Boolean(video.isLive);
   const isDirect = video.kind === 'direct';
@@ -65,15 +67,20 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
   const [dragValue, setDragValue] = useState<number | null>(null);
+  const [seeking, setSeeking] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
   const [, setTick] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const nativeVideoRef = useRef<HTMLVideoElement>(null);
   const playerRef = useRef<any>(null);
   const hlsRef = useRef<any>(null);
+  const seekTrackRef = useRef<HTMLDivElement>(null);
   const applyingUntilRef = useRef(0);
   const dragValueRef = useRef<number | null>(null);
-  const dragTimerRef = useRef<number | null>(null);
+  const draggingSeekRef = useRef(false);
+  const controlsTimerRef = useRef<number | null>(null);
+  const playingRef = useRef(playback.playing);
 
   // Latest values for callbacks and timers.
   const clockOffsetRef = useRef(clockOffset);
@@ -381,6 +388,8 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
     if (!playback.playing || !ready || isIframe || needsGesture) return;
     const timer = window.setInterval(() => {
       if (Date.now() < applyingUntilRef.current) return;
+      // Never fight the user while they are dragging the seek bar.
+      if (draggingSeekRef.current) return;
       const target = targetNow();
 
       // Live streams stay at the live edge; there is no shared timeline to chase.
@@ -450,6 +459,42 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
+  // Show the controls when the player cannot auto-hide them, and auto-hide them
+  // a few seconds after playback starts or after the last interaction.
+  useEffect(() => {
+    playingRef.current = playback.playing;
+    const canHide = playback.playing && ready && !needsGesture && !playbackError && !isIframe;
+    if (!canHide) {
+      clearControlsTimer();
+      setControlsVisible(true);
+      return;
+    }
+    setControlsVisible(true);
+    scheduleHideControls();
+    return clearControlsTimer;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playback.playing, ready, needsGesture, playbackError, isIframe]);
+
+  useEffect(() => clearControlsTimer, []);
+
+  // After a reconnect: the host pushes its real position to the shared timeline,
+  // guests jump to the shared timeline once. The video is never reloaded here.
+  useEffect(() => {
+    if (!syncSignal || !ready || isIframe) return;
+    if (isHostRef.current) {
+      if (needsGestureRef.current) return;
+      const position = Math.max(0, getLocalTime());
+      if (playbackRef.current.playing) {
+        socket.emit('player:play', { position });
+      } else {
+        socket.emit('player:pause', { position });
+      }
+    } else {
+      forceSync();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSignal, ready]);
+
   // ---------------------------------------------------------------------
   // Host actions
   // ---------------------------------------------------------------------
@@ -505,19 +550,19 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
     if (isDirect) {
       const el = nativeVideoRef.current;
       if (!el) return;
-      markApplying(500);
+      markApplying(900);
       try {
         el.currentTime = value;
       } catch {
         // ignore
       }
       setLocalTime(value);
-      if (Math.abs(value - targetNow()) > 0.3) {
+      if (Math.abs(value - targetNow()) > 0.15) {
         socket.emit('player:seek', { position: Math.max(0, value) });
       }
     } else if (isEmbed) {
       const player = playerRef.current;
-      markApplying(900);
+      markApplying(1400);
       try {
         player?.seekTo(value, 'seconds');
       } catch {
@@ -530,38 +575,100 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
 
   function seekRelative(delta: number) {
     if (!isHost || !ready || isIframe) return;
-    const base = isEmbed ? getLocalTime() : getLocalTime();
+    const base = getLocalTime();
     const next = clamp(base + delta, 0, totalDuration || Math.max(0, base + delta));
     commitSeek(next);
   }
 
-  function clearDragTimer() {
-    if (dragTimerRef.current != null) {
-      window.clearTimeout(dragTimerRef.current);
-      dragTimerRef.current = null;
+  // ---------------------------------------------------------------------
+  // Seek bar: a custom slider driven by pointer events with pointer capture.
+  // Native <input type="range"> loses the drag on touch screens (scroll steals it)
+  // and seeks in noisy steps, so the timeline is a plain div here.
+  // ---------------------------------------------------------------------
+
+  function canSeekNow(): boolean {
+    return isHostRef.current && readyRef.current && currentDuration() > 0 && !videoRef.current.isLive && !isIframe;
+  }
+
+  function seekValueFromClientX(clientX: number): number {
+    const el = seekTrackRef.current;
+    const duration = currentDuration();
+    if (!el || duration <= 0) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
+    return clamp(ratio * duration, 0, Math.max(0, duration - 0.05));
+  }
+
+  function handleSeekPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!canSeekNow()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // pointer capture is optional
+    }
+    draggingSeekRef.current = true;
+    setSeeking(true);
+    revealControls(false);
+    const value = seekValueFromClientX(event.clientX);
+    dragValueRef.current = value;
+    setDragValue(value);
+  }
+
+  function handleSeekPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!draggingSeekRef.current) return;
+    event.preventDefault();
+    const value = seekValueFromClientX(event.clientX);
+    dragValueRef.current = value;
+    setDragValue(value);
+  }
+
+  function handleSeekPointerUp() {
+    if (!draggingSeekRef.current) return;
+    draggingSeekRef.current = false;
+    setSeeking(false);
+    const value = dragValueRef.current;
+    dragValueRef.current = null;
+    if (value != null) {
+      setDragValue(null);
+      commitSeek(value);
+    } else {
+      setDragValue(null);
+    }
+    revealControls(true);
+  }
+
+  // ---------------------------------------------------------------------
+  // Controls overlay auto-hide while the video is playing
+  // ---------------------------------------------------------------------
+
+  function clearControlsTimer() {
+    if (controlsTimerRef.current != null) {
+      window.clearTimeout(controlsTimerRef.current);
+      controlsTimerRef.current = null;
     }
   }
 
-  // The slider can lose pointerup on touch screens (the browser turns the drag into a
-  // scroll gesture). Commit on a short pause as well, so a seek always lands.
-  function handleDragStart(value: number) {
-    dragValueRef.current = value;
-    setDragValue(value);
-    clearDragTimer();
-    dragTimerRef.current = window.setTimeout(() => {
-      dragTimerRef.current = null;
-      handleDragCommit();
-    }, 450);
+  function scheduleHideControls() {
+    clearControlsTimer();
+    controlsTimerRef.current = window.setTimeout(() => {
+      controlsTimerRef.current = null;
+      if (playingRef.current && !draggingSeekRef.current && !needsGestureRef.current) {
+        setControlsVisible(false);
+      }
+    }, 2800);
   }
 
-  function handleDragCommit() {
-    clearDragTimer();
-    if (!isHost) return;
-    const value = dragValueRef.current;
-    if (value == null) return;
-    dragValueRef.current = null;
-    setDragValue(null);
-    commitSeek(value);
+  function revealControls(autoHide = true) {
+    setControlsVisible(true);
+    if (autoHide) scheduleHideControls();
+    else clearControlsTimer();
+  }
+
+  function handlePlayerActivity() {
+    if (playbackRef.current.playing && !needsGestureRef.current) revealControls(true);
   }
 
   async function toggleFullscreen() {
@@ -676,6 +783,8 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
   const seekPercent = totalDuration > 0 ? clamp((displayedTime / totalDuration) * 100, 0, 100) : 0;
   const canSeek = isHost && ready && totalDuration > 0 && !isLive && !isIframe;
   const showPlayIcon = !(playback.playing && !needsGesture);
+  const canAutoHide = playback.playing && ready && !needsGesture && !playbackError && !isIframe;
+  const showControlsBar = !canAutoHide || controlsVisible || seeking;
 
   const playerConfig = {
     youtube: {
@@ -693,6 +802,8 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
   return (
     <div
       ref={containerRef}
+      onPointerMove={handlePlayerActivity}
+      onPointerDown={handlePlayerActivity}
       className="player-shell relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-black shadow-card"
     >
       {/* ---------------- Media layer ---------------- */}
@@ -904,30 +1015,50 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }
           </div>
         </div>
       ) : (
-        <div className="absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/95 via-black/60 to-transparent px-3 pb-2 pt-12 sm:px-4 sm:pb-2.5">
+        <div
+          className={cn(
+            'absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/95 via-black/60 to-transparent px-3 pb-2 pt-12 transition-opacity duration-300 sm:px-4 sm:pb-2.5',
+            !showControlsBar && 'pointer-events-none opacity-0',
+          )}
+        >
           {/* Timeline */}
           <div className="flex items-center gap-2.5">
             <span className="w-9 shrink-0 text-right text-[11px] font-medium tabular-nums text-white/75 sm:w-11 sm:text-xs">
               {isLive ? 'LIVE' : formatTime(displayedTime)}
             </span>
-            <input
-              type="range"
-              min={0}
-              max={totalDuration > 0 ? totalDuration : 100}
-              step={0.1}
-              value={clamp(displayedTime, 0, totalDuration > 0 ? totalDuration : 100)}
-              disabled={!canSeek}
-              onChange={(event) => handleDragStart(Number(event.target.value))}
-              onPointerUp={handleDragCommit}
-              onPointerCancel={handleDragCommit}
-              onTouchEnd={handleDragCommit}
-              onMouseUp={handleDragCommit}
-              onKeyUp={handleDragCommit}
-              onBlur={handleDragCommit}
+            <div
+              ref={seekTrackRef}
+              role="slider"
               aria-label="Перемотка видео"
-              className="vr-range min-w-0 flex-1 disabled:cursor-default"
-              style={{ '--vr-progress': `${seekPercent}%` } as CSSProperties}
-            />
+              aria-valuemin={0}
+              aria-valuemax={Math.round(totalDuration)}
+              aria-valuenow={Math.round(displayedTime)}
+              aria-disabled={!canSeek}
+              onPointerDown={handleSeekPointerDown}
+              onPointerMove={handleSeekPointerMove}
+              onPointerUp={handleSeekPointerUp}
+              onPointerCancel={handleSeekPointerUp}
+              onLostPointerCapture={handleSeekPointerUp}
+              className={cn(
+                'relative flex h-8 min-w-0 flex-1 touch-none select-none items-center',
+                canSeek ? 'cursor-pointer' : 'cursor-default',
+              )}
+            >
+              <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/20 sm:h-1">
+                <div
+                  className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-violet-400 to-fuchsia-400"
+                  style={{ width: `${seekPercent}%` }}
+                />
+              </div>
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_2px_10px_rgba(0,0,0,0.55)]',
+                  seeking || dragValue != null ? 'h-5 w-5' : 'h-4 w-4 sm:h-3.5 sm:w-3.5',
+                )}
+                style={{ left: `${seekPercent}%` }}
+              />
+            </div>
             <span className="w-9 shrink-0 text-[11px] font-medium tabular-nums text-white/55 sm:w-11 sm:text-xs">
               {isLive ? '' : totalDuration > 0 ? formatTime(totalDuration) : '--:--'}
             </span>

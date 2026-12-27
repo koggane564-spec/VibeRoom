@@ -48,9 +48,10 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_USERS = 20;
 const MAX_ROOMS = 2000;
 const HOST_GRACE_MS = 12_000;
-const MEMBER_RESERVED_MS = 2 * 60 * 1000;
-const ROOM_EMPTY_TTL_MS = 2 * 60 * 1000;
+const MEMBER_RESERVED_MS = 10 * 60 * 1000;
+const ROOM_EMPTY_TTL_MS = 10 * 60 * 1000;
 const MAX_MESSAGES = 120;
+const REACTION_EMOJI = ['❤️', '😂', '😮', '😢', '🔥', '👏', '👍', '🤔', '💀', '🎉'];
 const COLORS = ['#f472b6', '#a78bfa', '#38bdf8', '#34d399', '#fbbf24', '#fb7185', '#22d3ee', '#c084fc', '#4ade80', '#fb923c'];
 
 const rooms = new Map<string, Room>();
@@ -501,7 +502,10 @@ export function attachSocketServer(httpServer: HttpServer): IO {
           if (oldSocket) {
             oldSocket.leave(room.code);
             oldSocket.data = {};
-            oldSocket.emit('room:error', { message: 'Комната открыта в другой вкладке или на другом устройстве.' });
+            oldSocket.emit('room:error', {
+              message: 'Комната открыта в другой вкладке или на другом устройстве.',
+              code: 'DUPLICATE_TAB',
+            });
           }
         }
         attachSocket(socket, room, member);
@@ -706,11 +710,18 @@ export function attachSocketServer(httpServer: HttpServer): IO {
         done({ ok: false, error: 'Слишком много сообщений. Немного помолчите.', code: 'RATE_LIMITED' });
         return;
       }
-      const text = String(payload?.text ?? '')
+      const findUserMessage = (id: unknown): ChatMessage | undefined => {
+        if (typeof id !== 'string' || !id) return undefined;
+        return room.messages.find((item) => item.id === id && item.kind === 'user');
+      };
+      const forwardSource = findUserMessage(payload?.forwardId);
+      let text = String(payload?.text ?? '')
         .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
         .replace(/\r/g, '')
         .trim()
         .slice(0, 400);
+      // A forwarded message repeats the source text; no new text is required.
+      if (forwardSource) text = forwardSource.text;
       if (!text) {
         done({ ok: false, error: 'Сообщение пустое.', code: 'EMPTY_MESSAGE' });
         return;
@@ -724,10 +735,56 @@ export function attachSocketServer(httpServer: HttpServer): IO {
         text,
         at: Date.now(),
       };
+      if (forwardSource) {
+        message.forwardedFrom = forwardSource.name || 'Гость';
+      } else {
+        const replySource = findUserMessage(payload?.replyToId);
+        if (replySource) {
+          message.replyTo = {
+            id: replySource.id,
+            name: replySource.name || 'Гость',
+            text: replySource.text.slice(0, 140),
+          };
+        }
+      }
       pushMessage(room, message);
       room.lastActivity = Date.now();
       io.to(room.code).emit('room:chat', message);
       done({ ok: true });
+    });
+
+    // ---- Chat reactions ---------------------------------------------------
+    socket.on('chat:react', (payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) {
+        fail(ack, 'Вы не в комнате.', 'NOT_IN_ROOM');
+        return;
+      }
+      const { room, member } = ctx;
+      if (!checkRateLimit(`react:${member.id}`, 40, 5000)) {
+        fail(ack, 'Слишком много реакций. Немного подождите.', 'RATE_LIMITED');
+        return;
+      }
+      const emoji = String(payload?.emoji ?? '');
+      if (!REACTION_EMOJI.includes(emoji)) {
+        fail(ack, 'Такую реакцию поставить нельзя.', 'BAD_EMOJI');
+        return;
+      }
+      const message = room.messages.find((item) => item.id === payload?.messageId && item.kind === 'user');
+      if (!message) {
+        fail(ack, 'Сообщение не найдено.', 'NOT_FOUND');
+        return;
+      }
+      const reactions: Record<string, string[]> = { ...(message.reactions || {}) };
+      const holders = new Set(reactions[emoji] || []);
+      if (holders.has(member.id)) holders.delete(member.id);
+      else holders.add(member.id);
+      if (holders.size > 0) reactions[emoji] = [...holders];
+      else delete reactions[emoji];
+      message.reactions = reactions;
+      room.lastActivity = Date.now();
+      io.to(room.code).emit('room:chat:update', message);
+      if (typeof ack === 'function') ack({ ok: true });
     });
 
     socket.on('disconnect', () => handleDisconnect(socket));
