@@ -639,26 +639,25 @@ export function ChatPanel({ messages, selfId, connected, typingUsers = [], onSen
         )}
 
         <div className="flex items-center gap-1.5">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleFilePick}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={!connected || uploading}
+          <label
             aria-label="Отправить фото или картинку"
             title="Фото / картинка"
             className={cn(
               'grid h-10 w-9 shrink-0 place-items-center rounded-xl transition-colors',
-              uploading ? 'text-fuchsia-200' : 'text-white/50 hover:bg-white/10 hover:text-white',
+              !connected || uploading ? 'pointer-events-none opacity-50' : 'cursor-pointer text-white/50 hover:bg-white/10 hover:text-white',
+              uploading && 'text-fuchsia-200',
             )}
           >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleFilePick}
+              disabled={!connected || uploading}
+            />
             {uploading ? <Loader2 className="h-5 w-5 animate-spin" /> : <span className="text-lg">📷</span>}
-          </button>
+          </label>
           <button
             type="button"
             onClick={() => setEmojiOpen((value) => !value)}
