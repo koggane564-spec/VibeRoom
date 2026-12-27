@@ -508,14 +508,37 @@ function youtubeItem(videoId: string, title: string, author: string | null, dura
   });
 }
 
-async function extractYouTubeSingle(rawUrl: string, videoId: string): Promise<VideoInfo> {
-  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  // YouTube must play only through our own player/proxy, never through YouTube's UI.
+async function extractYouTubeSingle(rawUrl: string, videoId?: string): Promise<VideoInfo> {
+  const parsedId = videoId || rawUrl.match(/[?&]v=([A-Za-z0-9_-]{11})/)?.[1] || rawUrl.split('/').pop() || '';
+  const watchUrl = parsedId ? `https://www.youtube.com/watch?v=${parsedId}` : rawUrl;
+  let lastError: unknown = null;
+  // Strategy 1: default (web client with challenge solver).
   try {
     return await extractYtdlpDirect(watchUrl, 'youtube', 35_000);
   } catch (error) {
-    throw toExtractError(error);
+    lastError = error;
   }
+  // Strategy 2: mobile web client.
+  try {
+    const info = await runYtdlp(watchUrl, {
+      extraArgs: ['--no-playlist', '--extractor-args', 'youtube:player_client=mweb'],
+      timeoutMs: 35_000,
+    });
+    return videoFromYtdlpInfo(info as YtInfo, watchUrl, 'youtube');
+  } catch (error) {
+    lastError = error;
+  }
+  // Strategy 3: tv client.
+  try {
+    const info = await runYtdlp(watchUrl, {
+      extraArgs: ['--no-playlist', '--extractor-args', 'youtube:player_client=tv'],
+      timeoutMs: 35_000,
+    });
+    return videoFromYtdlpInfo(info as YtInfo, watchUrl, 'youtube');
+  } catch (error) {
+    lastError = error;
+  }
+  throw toExtractError(lastError);
 }
 
 async function extractYouTubePlaylist(
@@ -558,7 +581,7 @@ async function extractYouTubePlaylist(
       let firstIndex = 0;
       for (let i = 0; i < items.length; i += 1) {
         try {
-          directFirst = await extractYtdlpDirect(items[i].webpageUrl, 'youtube', 35_000);
+          directFirst = await extractYouTubeSingle(items[i].webpageUrl);
           firstIndex = i;
           break;
         } catch {
