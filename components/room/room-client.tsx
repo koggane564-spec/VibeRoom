@@ -968,6 +968,13 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               hostOnline={hostOnline}
               syncSignal={syncSignal}
               floatingReactions={floatingReactions}
+              chatMessages={room.messages}
+              chatSelfId={selfId}
+              chatConnected={connected}
+              chatTypingUsers={typingUsers}
+              onChatSend={sendChat}
+              onChatReact={reactToMessage}
+              onChatTyping={sendTyping}
             />
           ) : (
             <div className="relative flex min-h-[340px] flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-[radial-gradient(120%_120%_at_15%_0%,#1c1238_0%,#0d0a19_48%,#210d1d_100%)] p-5 text-center shadow-card sm:min-h-[420px] sm:p-8">

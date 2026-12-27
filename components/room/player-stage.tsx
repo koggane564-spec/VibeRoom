@@ -19,8 +19,9 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { getSocket } from '@/lib/socket-client';
+import { ChatPanel } from '@/components/room/chat-panel';
 import { clamp, cn, formatTime, targetPosition } from '@/lib/utils';
-import type { PlaybackState, VideoInfo } from '@/lib/types';
+import type { ActionAck, ChatMessage, PlaybackState, VideoInfo } from '@/lib/types';
 
 // react-player v2 exposes an imperative API (seekTo/getCurrentTime) via ref.
 // It is browser-only, so load it on the client.
@@ -36,6 +37,14 @@ interface PlayerStageProps {
   syncSignal?: number;
   /** Floating emoji reactions to render over the video. */
   floatingReactions?: { id: string; emoji: string }[];
+  /** Optional chat data so the chat can be opened while the video is fullscreen. */
+  chatMessages?: ChatMessage[];
+  chatSelfId?: string | null;
+  chatConnected?: boolean;
+  chatTypingUsers?: string[];
+  onChatSend?: (text: string, options?: { replyToId?: string; forwardId?: string; imageUrl?: string }) => Promise<ActionAck>;
+  onChatReact?: (messageId: string, emoji: string) => void;
+  onChatTyping?: (typing: boolean) => void;
 }
 
 function clampToDuration(value: number, duration: number | null | undefined): number {
@@ -51,7 +60,7 @@ function resolveEmbedSrc(url: string | undefined, hostname: string): string {
   return url.replace(/__PARENT__/g, encodeURIComponent(hostname || 'localhost'));
 }
 
-export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, syncSignal = 0, floatingReactions = [] }: PlayerStageProps) {
+export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, syncSignal = 0, floatingReactions = [], chatMessages, chatSelfId, chatConnected, chatTypingUsers, onChatSend, onChatReact, onChatTyping }: PlayerStageProps) {
   const socket = getSocket();
   const isLive = Boolean(video.isLive);
   const isDirect = video.kind === 'direct';
@@ -75,7 +84,12 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
   const [dragValue, setDragValue] = useState<number | null>(null);
   const [seeking, setSeeking] = useState(false);
   const [reactionOpen, setReactionOpen] = useState(false);
+  const [fullscreenChatOpen, setFullscreenChatOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+
+  useEffect(() => {
+    if (!isFullscreen) setFullscreenChatOpen(false);
+  }, [isFullscreen]);
   const [, setTick] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1049,6 +1063,23 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         ))}
       </div>
 
+      {/* ---------------- Fullscreen chat overlay ---------------- */}
+      {isFullscreen && fullscreenChatOpen && onChatSend && chatMessages && (
+        <div className="absolute inset-y-4 right-4 z-50 w-[320px] max-w-[calc(100%-2rem)] overflow-hidden rounded-2xl border border-white/10 bg-[#0b0b14]/95 shadow-2xl backdrop-blur-xl">
+          <ChatPanel
+            messages={chatMessages}
+            selfId={chatSelfId ?? null}
+            connected={chatConnected ?? false}
+            typingUsers={chatTypingUsers ?? []}
+            onSend={onChatSend}
+            onReact={onChatReact}
+            onTyping={onChatTyping}
+            onClose={() => setFullscreenChatOpen(false)}
+            className="h-full"
+          />
+        </div>
+      )}
+
       {/* ---------------- Bottom controls ---------------- */}
       {isIframe ? (
         <div className="absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pb-2.5 pt-10 sm:px-4">
@@ -1067,6 +1098,18 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
                 <span className="sm:hidden">Обновить</span>
               </button>
             )}
+            {isFullscreen && onChatSend && (
+              <button
+                type="button"
+                onClick={() => setFullscreenChatOpen((value) => !value)}
+                aria-label="Открыть чат"
+                title="Чат"
+                className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                💬
+              </button>
+            )}
+
             <button
               type="button"
               onClick={toggleFullscreen}
@@ -1222,6 +1265,18 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
             >
               <SmilePlus className="h-4 w-4" />
             </button>
+
+            {isFullscreen && onChatSend && (
+              <button
+                type="button"
+                onClick={() => setFullscreenChatOpen((value) => !value)}
+                aria-label="Открыть чат"
+                title="Чат"
+                className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                💬
+              </button>
+            )}
 
             <button
               type="button"
