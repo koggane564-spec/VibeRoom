@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const YTDLP_BIN = process.env.YTDLP_PATH || 'yt-dlp';
 const MAX_BUFFER = 64 * 1024 * 1024;
@@ -25,8 +28,21 @@ export interface RunYtdlpOptions {
  * Cookies are optional: set YTDLP_COOKIES_FILE to a Netscape cookies.txt file
  * when a site (Instagram, VK, etc.) requires a logged-in session.
  */
+function resolveCookiesFile(): string | undefined {
+  if (process.env.YTDLP_COOKIES_FILE) return process.env.YTDLP_COOKIES_FILE;
+  const content = process.env.YTDLP_COOKIES;
+  if (!content) return undefined;
+  const path = join(tmpdir(), 'viberoom-ytdlp-cookies.txt');
+  try {
+    writeFileSync(path, content, 'utf-8');
+    return path;
+  } catch {
+    return undefined;
+  }
+}
+
 export function runYtdlp(url: string, options: RunYtdlpOptions = {}): Promise<Record<string, unknown>> {
-  const cookies = process.env.YTDLP_COOKIES_FILE;
+  const cookies = resolveCookiesFile();
   const args = [
     '--ignore-config',
     '-J',

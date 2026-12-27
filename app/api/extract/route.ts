@@ -31,7 +31,7 @@ async function handleExtract(input: string | null, rateKey: string) {
   } catch (error) {
     if (error instanceof ExtractError) {
       return NextResponse.json(
-        { ok: false, error: error.message, code: error.code, debug: String(error) },
+        { ok: false, error: error.message, code: error.code },
         { status: error.status, headers: { 'Cache-Control': 'no-store' } },
       );
     }
