@@ -1,0 +1,1008 @@
+'use client';
+
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import dynamic from 'next/dynamic';
+import {
+  AlertCircle,
+  Loader2,
+  Lock,
+  Maximize,
+  Minimize,
+  Pause,
+  Play,
+  RefreshCw,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { getSocket } from '@/lib/socket-client';
+import { clamp, cn, formatTime, targetPosition } from '@/lib/utils';
+import type { PlaybackState, VideoInfo } from '@/lib/types';
+
+// react-player v2 exposes an imperative API (seekTo/getCurrentTime) via ref.
+// It is browser-only, so load it on the client.
+const DynamicReactPlayer = dynamic(() => import('react-player'), { ssr: false }) as any;
+
+interface PlayerStageProps {
+  video: VideoInfo;
+  playback: PlaybackState;
+  clockOffset: number;
+  isHost: boolean;
+  hostOnline: boolean;
+}
+
+function clampToDuration(value: number, duration: number | null | undefined): number {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  if (duration && Number.isFinite(duration) && duration > 0) {
+    return Math.min(value, Math.max(0, duration - 0.05));
+  }
+  return value;
+}
+
+function resolveEmbedSrc(url: string | undefined, hostname: string): string {
+  if (!url) return '';
+  return url.replace(/__PARENT__/g, encodeURIComponent(hostname || 'localhost'));
+}
+
+export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline }: PlayerStageProps) {
+  const socket = getSocket();
+  const isLive = Boolean(video.isLive);
+  const isDirect = video.kind === 'direct';
+  const isEmbed = video.kind === 'embed';
+  const isIframe = video.kind === 'iframe';
+  const reloadable = isDirect || isEmbed;
+
+  // PlayerStage is only mounted after the client has joined a room, so window is available here.
+  const [hostname] = useState(() => (typeof window !== 'undefined' ? window.location.hostname || 'localhost' : 'localhost'));
+  const [ready, setReady] = useState(false);
+  const [playerPlaying, setPlayerPlaying] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [localTime, setLocalTime] = useState(0);
+  const [duration, setDuration] = useState<number | null>(video.duration ?? null);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [needsGesture, setNeedsGesture] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
+  const [dragValue, setDragValue] = useState<number | null>(null);
+  const [, setTick] = useState(0);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const nativeVideoRef = useRef<HTMLVideoElement>(null);
+  const playerRef = useRef<any>(null);
+  const hlsRef = useRef<any>(null);
+  const applyingUntilRef = useRef(0);
+  const dragValueRef = useRef<number | null>(null);
+  const dragTimerRef = useRef<number | null>(null);
+
+  // Latest values for callbacks and timers.
+  const clockOffsetRef = useRef(clockOffset);
+  clockOffsetRef.current = clockOffset;
+  const playbackRef = useRef(playback);
+  playbackRef.current = playback;
+  const isHostRef = useRef(isHost);
+  isHostRef.current = isHost;
+  const videoRef = useRef(video);
+  videoRef.current = video;
+  const needsGestureRef = useRef(needsGesture);
+  needsGestureRef.current = needsGesture;
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  const startedRef = useRef(started);
+  startedRef.current = started;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
+  const localTimeRef = useRef(localTime);
+  localTimeRef.current = localTime;
+
+  const totalDuration = (duration && duration > 0 ? duration : video.duration) || 0;
+
+  // ---------------------------------------------------------------------
+  // Basic helpers
+  // ---------------------------------------------------------------------
+
+  function markApplying(ms = 1200) {
+    applyingUntilRef.current = Date.now() + ms;
+  }
+
+  function targetNow(): number {
+    return targetPosition(playbackRef.current, Date.now() + clockOffsetRef.current, Boolean(videoRef.current.isLive));
+  }
+
+  function currentDuration(): number {
+    return durationRef.current && durationRef.current > 0 ? durationRef.current : videoRef.current.duration || 0;
+  }
+
+  function clampHere(value: number): number {
+    return clampToDuration(value, currentDuration());
+  }
+
+  function getLocalTime(): number {
+    if (isDirect) return nativeVideoRef.current?.currentTime ?? 0;
+    if (isEmbed) {
+      try {
+        const value = Number(playerRef.current?.getCurrentTime?.());
+        if (Number.isFinite(value)) return value;
+      } catch {
+        // fall through
+      }
+      return localTimeRef.current;
+    }
+    return localTimeRef.current;
+  }
+
+  function applyNative() {
+    const el = nativeVideoRef.current;
+    if (!el) return;
+    const state = playbackRef.current;
+    const target = clampHere(targetNow());
+    const local = el.currentTime || 0;
+    if (Math.abs(local - target) > 0.6) {
+      markApplying(900);
+      try {
+        el.currentTime = target;
+      } catch {
+        // ignore
+      }
+      setLocalTime(target);
+    }
+    if (state.playing) {
+      if (el.paused) {
+        markApplying(1600);
+        const promise = el.play();
+        if (promise) {
+          promise.catch(() => {
+            if (!needsGestureRef.current) setNeedsGesture(true);
+          });
+        }
+      }
+    } else if (!el.paused) {
+      markApplying(600);
+      el.pause();
+    }
+  }
+
+  function applyEmbed() {
+    const player = playerRef.current;
+    if (!player) return;
+    const state = playbackRef.current;
+    const target = clampHere(targetNow());
+    let local = localTimeRef.current;
+    try {
+      const value = Number(player.getCurrentTime?.());
+      if (Number.isFinite(value)) local = value;
+    } catch {
+      // ignore
+    }
+    if (Math.abs(local - target) > 0.7) {
+      markApplying(1200);
+      try {
+        player.seekTo(target, 'seconds');
+      } catch {
+        // ignore
+      }
+    }
+    setPlayerPlaying(state.playing);
+  }
+
+  function handleReady() {
+    if (needsGestureRef.current) {
+      // keep the overlay; user interaction is still required
+    }
+    setReady(true);
+    readyRef.current = true;
+    setPlaybackError(null);
+    window.setTimeout(() => {
+      if (videoRef.current.kind === 'direct') {
+        applyNative();
+      } else if (videoRef.current.kind === 'embed') {
+        setNeedsGesture(false);
+        needsGestureRef.current = false;
+        markApplying(1400);
+        applyEmbed();
+      }
+    }, 0);
+  }
+
+  function forceSync() {
+    const state = playbackRef.current;
+    setNeedsGesture(false);
+    needsGestureRef.current = false;
+    markApplying(1600);
+    const target = clampHere(targetNow());
+    if (isDirect) {
+      const el = nativeVideoRef.current;
+      if (!el) return;
+      try {
+        el.currentTime = target;
+      } catch {
+        // ignore
+      }
+      setLocalTime(target);
+      if (state.playing) {
+        const promise = el.play();
+        if (promise) promise.catch(() => setNeedsGesture(true));
+      } else {
+        el.pause();
+      }
+    } else if (isEmbed) {
+      try {
+        playerRef.current?.seekTo(target, 'seconds');
+      } catch {
+        // ignore
+      }
+      setPlayerPlaying(state.playing);
+    }
+  }
+
+  function retryPlayer() {
+    setPlaybackError(null);
+    setReady(false);
+    readyRef.current = false;
+    setStarted(false);
+    startedRef.current = false;
+    setPlayerPlaying(false);
+    setNeedsGesture(false);
+    needsGestureRef.current = false;
+    setLocalTime(0);
+    setRetryKey((key) => key + 1);
+  }
+
+  // ---------------------------------------------------------------------
+  // Setup effects
+  // ---------------------------------------------------------------------
+
+  // Native <video> + hls.js for direct files and m3u8 streams.
+  useEffect(() => {
+    if (!isDirect) return;
+    const el = nativeVideoRef.current;
+    if (!el) return;
+    const src: string = video.streamUrl || '';
+    if (!src) {
+      setPlaybackError('Не удалось получить ссылку на видеопоток.');
+      return;
+    }
+    let disposed = false;
+    let hls: any = null;
+
+    async function setup() {
+      if (!el) return;
+      if (video.isHls) {
+        const nativeHls = el.canPlayType('application/vnd.apple.mpegurl');
+        try {
+          const mod = await import('hls.js');
+          const Hls = mod.default;
+          if (disposed) return;
+          if (Hls.isSupported()) {
+            hls = new Hls({
+              enableWorker: true,
+              backBufferLength: 90,
+              maxBufferLength: 30,
+              capLevelToPlayerSize: true,
+            });
+            hlsRef.current = hls;
+            hls.on(Hls.Events.ERROR, (_event: unknown, data: any) => {
+              if (!data?.fatal) return;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                try {
+                  hls.startLoad();
+                  return;
+                } catch {
+                  // fall through to the error message
+                }
+              }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                try {
+                  hls.recoverMediaError();
+                  return;
+                } catch {
+                  // fall through to the error message
+                }
+              }
+              setPlaybackError((prev) => prev ?? 'Не удалось воспроизвести HLS-поток. Возможно, ссылка устарела.');
+            });
+            hls.loadSource(src);
+            hls.attachMedia(el);
+            return;
+          }
+        } catch {
+          // try native HLS below
+        }
+        if (nativeHls) {
+          el.src = src;
+          return;
+        }
+        setPlaybackError('Этот браузер не поддерживает воспроизведение HLS.');
+        return;
+      }
+      el.src = src;
+    }
+
+    void setup();
+
+    return () => {
+      disposed = true;
+      try {
+        hls?.destroy();
+      } catch {
+        // ignore
+      }
+      hlsRef.current = null;
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDirect, video.streamUrl, video.isHls, retryKey]);
+
+  // Per-viewer volume (never synchronized between participants).
+  useEffect(() => {
+    const el = nativeVideoRef.current;
+    if (el) {
+      el.volume = volume;
+      el.muted = muted;
+    }
+  }, [volume, muted, ready, isDirect]);
+
+  // Apply every authoritative playback state change.
+  useEffect(() => {
+    if (!ready || isIframe) return;
+    setNeedsGesture(false);
+    needsGestureRef.current = false;
+    if (isDirect) applyNative();
+    else if (isEmbed) applyEmbed();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playback.revision, ready, isDirect, isEmbed, isIframe]);
+
+  // If the player did not actually start (autoplay blocked or the play() promise is
+  // still pending because the guest opened an invite link without a click), show a
+  // tap-to-watch overlay. This covers both native <video> and embedded players.
+  useEffect(() => {
+    if (isIframe || !ready || !playback.playing || started || playbackError) return;
+    const timer = window.setTimeout(() => {
+      if (!startedRef.current) setNeedsGesture(true);
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [isIframe, ready, playback.playing, playback.revision, started, playbackError]);
+
+  // Re-render while playing so guests' progress bar and timeline follow server time.
+  useEffect(() => {
+    if (!playback.playing || !ready) return;
+    const timer = window.setInterval(() => setTick((value) => value + 1), 500);
+    return () => window.clearInterval(timer);
+  }, [playback.playing, ready]);
+
+  // Drift correction: guests follow the server timeline, the host's player is the source of truth.
+  useEffect(() => {
+    if (!playback.playing || !ready || isIframe || needsGesture) return;
+    const timer = window.setInterval(() => {
+      if (Date.now() < applyingUntilRef.current) return;
+      const target = targetNow();
+
+      // Live streams stay at the live edge; there is no shared timeline to chase.
+      if (videoRef.current.isLive) {
+        if (!isHostRef.current && isDirect) {
+          const el = nativeVideoRef.current;
+          if (el?.paused && !needsGestureRef.current) {
+            markApplying(1600);
+            const promise = el.play();
+            if (promise) promise.catch(() => setNeedsGesture(true));
+          }
+        }
+        return;
+      }
+
+      if (isHostRef.current) {
+        const local = getLocalTime();
+        if (Number.isFinite(local) && Math.abs(local - target) > 1.8) {
+          markApplying(450);
+          socket.emit('player:seek', { position: Math.max(0, local) });
+        }
+        return;
+      }
+
+      if (isDirect) {
+        const el = nativeVideoRef.current;
+        if (!el) return;
+        const local = el.currentTime || 0;
+        if (Math.abs(local - target) > 0.9) {
+          markApplying(650);
+          try {
+            el.currentTime = clampHere(target);
+          } catch {
+            // ignore
+          }
+        }
+        if (el.paused && !needsGestureRef.current) {
+          markApplying(1600);
+          const promise = el.play();
+          if (promise) promise.catch(() => setNeedsGesture(true));
+        }
+      } else if (isEmbed) {
+        const player = playerRef.current;
+        if (!player) return;
+        const local = getLocalTime();
+        if (Number.isFinite(local) && Math.abs(local - target) > 1.1) {
+          markApplying(1300);
+          try {
+            player.seekTo(clampHere(target), 'seconds');
+          } catch {
+            // ignore
+          }
+        }
+        if (!startedRef.current && !needsGestureRef.current) {
+          // The autoplay-block timer will show the overlay if playback never starts.
+        }
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playback.playing, ready, isIframe, isDirect, isEmbed, needsGesture]);
+
+  // Fullscreen state.
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  // ---------------------------------------------------------------------
+  // Host actions
+  // ---------------------------------------------------------------------
+
+  function reportEvent(kind: 'play' | 'pause' | 'seek', position: number) {
+    if (!isHostRef.current) return;
+    if (Date.now() < applyingUntilRef.current) return;
+    const state = playbackRef.current;
+    if (kind === 'play') {
+      if (state.playing && Math.abs(position - targetNow()) < 1.2) return;
+      socket.emit('player:play', { position: Math.max(0, position) });
+    } else if (kind === 'pause') {
+      if (!state.playing) return;
+      socket.emit('player:pause', { position: Math.max(0, position) });
+    } else {
+      if (Math.abs(position - targetNow()) <= 0.7) return;
+      socket.emit('player:seek', { position: Math.max(0, position) });
+    }
+  }
+
+  function hostPlayPause() {
+    if (!isHost || !ready || isIframe) return;
+    const state = playbackRef.current;
+    if (isDirect) {
+      const el = nativeVideoRef.current;
+      if (!el) return;
+      if (state.playing) {
+        el.pause();
+      } else {
+        if (totalDuration > 0 && el.currentTime >= totalDuration - 0.25) {
+          try {
+            el.currentTime = 0;
+          } catch {
+            // ignore
+          }
+          setLocalTime(0);
+        }
+        const promise = el.play();
+        if (promise) promise.catch(() => setNeedsGesture(true));
+      }
+      return;
+    }
+    if (state.playing) {
+      socket.emit('player:pause', { position: clampHere(getLocalTime()) });
+    } else {
+      socket.emit('player:play', { position: clampHere(state.position) });
+    }
+  }
+
+  function commitSeek(rawValue: number) {
+    if (!isHost || !ready || isIframe) return;
+    const value = clamp(rawValue, 0, totalDuration || rawValue);
+    if (isDirect) {
+      const el = nativeVideoRef.current;
+      if (!el) return;
+      markApplying(500);
+      try {
+        el.currentTime = value;
+      } catch {
+        // ignore
+      }
+      setLocalTime(value);
+      if (Math.abs(value - targetNow()) > 0.3) {
+        socket.emit('player:seek', { position: Math.max(0, value) });
+      }
+    } else if (isEmbed) {
+      const player = playerRef.current;
+      markApplying(900);
+      try {
+        player?.seekTo(value, 'seconds');
+      } catch {
+        // ignore
+      }
+      setLocalTime(value);
+      socket.emit('player:seek', { position: value });
+    }
+  }
+
+  function seekRelative(delta: number) {
+    if (!isHost || !ready || isIframe) return;
+    const base = isEmbed ? getLocalTime() : getLocalTime();
+    const next = clamp(base + delta, 0, totalDuration || Math.max(0, base + delta));
+    commitSeek(next);
+  }
+
+  function clearDragTimer() {
+    if (dragTimerRef.current != null) {
+      window.clearTimeout(dragTimerRef.current);
+      dragTimerRef.current = null;
+    }
+  }
+
+  // The slider can lose pointerup on touch screens (the browser turns the drag into a
+  // scroll gesture). Commit on a short pause as well, so a seek always lands.
+  function handleDragStart(value: number) {
+    dragValueRef.current = value;
+    setDragValue(value);
+    clearDragTimer();
+    dragTimerRef.current = window.setTimeout(() => {
+      dragTimerRef.current = null;
+      handleDragCommit();
+    }, 450);
+  }
+
+  function handleDragCommit() {
+    clearDragTimer();
+    if (!isHost) return;
+    const value = dragValueRef.current;
+    if (value == null) return;
+    dragValueRef.current = null;
+    setDragValue(null);
+    commitSeek(value);
+  }
+
+  async function toggleFullscreen() {
+    const el = containerRef.current as any;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        return;
+      }
+      if (el.requestFullscreen) {
+        await el.requestFullscreen();
+      } else if (nativeVideoRef.current && (nativeVideoRef.current as any).webkitEnterFullscreen) {
+        (nativeVideoRef.current as any).webkitEnterFullscreen();
+      }
+    } catch {
+      // Fullscreen may be blocked inside some WebViews; ignore silently.
+    }
+  }
+
+  // Keyboard shortcuts for the host.
+  useEffect(() => {
+    if (!isHost || !ready || isIframe) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (event.code === 'Space') {
+        event.preventDefault();
+        hostPlayPause();
+      } else if (event.code === 'ArrowLeft') {
+        event.preventDefault();
+        seekRelative(-5);
+      } else if (event.code === 'ArrowRight') {
+        event.preventDefault();
+        seekRelative(5);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHost, ready, isIframe, playback.playing, playback.position, totalDuration]);
+
+  // ---------------------------------------------------------------------
+  // Native video events
+  // ---------------------------------------------------------------------
+
+  function handleNativePlay() {
+    setStarted(true);
+    startedRef.current = true;
+    setNeedsGesture(false);
+    needsGestureRef.current = false;
+    reportEvent('play', nativeVideoRef.current?.currentTime ?? 0);
+  }
+
+  function handleNativePause() {
+    reportEvent('pause', nativeVideoRef.current?.currentTime ?? 0);
+  }
+
+  function handleNativeSeeked() {
+    const el = nativeVideoRef.current;
+    if (!el) return;
+    setLocalTime(el.currentTime);
+    reportEvent('seek', el.currentTime);
+  }
+
+  // ---------------------------------------------------------------------
+  // Embedded player events (react-player v2)
+  // ---------------------------------------------------------------------
+
+  function getEmbedTime(): number {
+    try {
+      const value = Number(playerRef.current?.getCurrentTime?.());
+      if (Number.isFinite(value)) return value;
+    } catch {
+      // ignore
+    }
+    return localTimeRef.current;
+  }
+
+  function handleEmbedPlay() {
+    setStarted(true);
+    startedRef.current = true;
+    setNeedsGesture(false);
+    needsGestureRef.current = false;
+    setPlayerPlaying(true);
+    reportEvent('play', getEmbedTime());
+  }
+
+  function handleEmbedPause() {
+    setPlayerPlaying(false);
+    reportEvent('pause', getEmbedTime());
+  }
+
+  function handleEmbedEnded() {
+    if (!isHostRef.current) return;
+    socket.emit('player:ended', undefined);
+  }
+
+  function handleEmbedError() {
+    setReady(false);
+    readyRef.current = false;
+    setPlaybackError((prev) => prev ?? 'Плеер не смог загрузить видео. Возможно, автор запретил встраивание или ролик удалён.');
+  }
+
+  // ---------------------------------------------------------------------
+  // Derived display values
+  // ---------------------------------------------------------------------
+
+  const serverTarget = targetNow();
+  const hostDisplayTime = isHost ? localTime : isLive ? clamp(localTime, 0, Math.max(totalDuration, localTime)) : clamp(serverTarget, 0, totalDuration || serverTarget);
+  const displayedTime = dragValue ?? hostDisplayTime;
+  const seekPercent = totalDuration > 0 ? clamp((displayedTime / totalDuration) * 100, 0, 100) : 0;
+  const canSeek = isHost && ready && totalDuration > 0 && !isLive && !isIframe;
+  const showPlayIcon = !(playback.playing && !needsGesture);
+
+  const playerConfig = {
+    youtube: {
+      playerVars: {
+        rel: 0,
+        modestbranding: 1,
+        playsinline: 1,
+        iv_load_policy: 3,
+      },
+    },
+    vimeo: { playerVars: { playsinline: 1 } },
+    twitch: { options: { parent: [hostname] } },
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className="player-shell relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[0.08] bg-black shadow-card"
+    >
+      {/* ---------------- Media layer ---------------- */}
+      {isDirect && (
+        <video
+          ref={nativeVideoRef}
+          className="absolute inset-0 h-full w-full object-contain"
+          playsInline
+          preload="metadata"
+          poster={video.thumbnail || undefined}
+          onClick={() => {
+            if (isHost && ready) hostPlayPause();
+          }}
+          onLoadedMetadata={(event) => {
+            const d = event.currentTarget.duration;
+            if (Number.isFinite(d) && d > 0) {
+              setDuration(d);
+              durationRef.current = d;
+            }
+            handleReady();
+          }}
+          onCanPlay={() => {
+            if (!readyRef.current) handleReady();
+          }}
+          onPlay={handleNativePlay}
+          onPause={handleNativePause}
+          onSeeked={handleNativeSeeked}
+          onTimeUpdate={(event) => setLocalTime(event.currentTarget.currentTime)}
+          onEnded={() => {
+            if (isHostRef.current) socket.emit('player:ended', undefined);
+          }}
+          onError={() => {
+            setPlaybackError((prev) => prev ?? 'Не удалось воспроизвести видео. Возможно, ссылка устарела или формат не поддерживается.');
+          }}
+        />
+      )}
+
+      {isEmbed && (
+        <div className="absolute inset-0">
+          <DynamicReactPlayer
+            key={retryKey}
+            ref={playerRef}
+            url={video.playerUrl}
+            width="100%"
+            height="100%"
+            playing={playerPlaying && !needsGesture}
+            volume={volume}
+            muted={muted}
+            controls={isHost}
+            progressInterval={500}
+            config={playerConfig}
+            onReady={handleReady}
+            onPlay={handleEmbedPlay}
+            onPause={handleEmbedPause}
+            onEnded={handleEmbedEnded}
+            onError={handleEmbedError}
+            onDuration={(value: number) => {
+              if (Number.isFinite(value) && value > 0) {
+                setDuration(value);
+                durationRef.current = value;
+              }
+            }}
+            onProgress={(state: { playedSeconds: number }) => {
+              if (Number.isFinite(state?.playedSeconds)) setLocalTime(state.playedSeconds);
+            }}
+          />
+        </div>
+      )}
+
+      {isIframe && (
+        <iframe
+          key={`${video.id}:${playback.revision}:${retryKey}`}
+          src={resolveEmbedSrc(video.embedUrl, hostname)}
+          title={video.title}
+          className="absolute inset-0 h-full w-full"
+          allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+          allowFullScreen
+          referrerPolicy="no-referrer-when-downgrade"
+          onLoad={() => {
+            setReady(true);
+            readyRef.current = true;
+          }}
+        />
+      )}
+
+      {/* Guests cannot control playback. The transparent layer blocks clicks on media. */}
+      {!isHost && <div className="absolute inset-0 z-10" aria-hidden="true" />}
+
+      {/* ---------------- Top badges ---------------- */}
+      <div className="pointer-events-none absolute left-3 top-3 z-20 flex flex-wrap items-center gap-2">
+        {isLive && (
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-red-400/30 bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-red-100 backdrop-blur">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-400" />
+            Live
+          </span>
+        )}
+        {video.playlist && video.playlist.length > 1 && (
+          <span className="rounded-full border border-white/10 bg-black/45 px-2.5 py-1 text-[11px] font-medium text-white/85 backdrop-blur">
+            Плейлист · {(video.playlistIndex ?? 0) + 1}/{video.playlist.length}
+          </span>
+        )}
+        {isIframe && (
+          <span className="rounded-full border border-amber-400/25 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 backdrop-blur">
+            Внешний плеер
+          </span>
+        )}
+      </div>
+
+      <div className="pointer-events-none absolute right-3 top-3 z-20 flex items-center gap-2">
+        {!hostOnline && (
+          <span className="rounded-full border border-amber-400/25 bg-black/55 px-2.5 py-1 text-[11px] font-medium text-amber-200 backdrop-blur">
+            Хост переподключается…
+          </span>
+        )}
+        {!isHost && (
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/45 px-2.5 py-1 text-[11px] font-medium text-white/75 backdrop-blur">
+            <Lock className="h-3 w-3" />
+            Только просмотр
+          </span>
+        )}
+      </div>
+
+      {/* ---------------- Loading ---------------- */}
+      {!ready && !playbackError && !isIframe && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+          <span className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/55 px-3.5 py-2 text-xs text-white/70 backdrop-blur">
+            <Loader2 className="h-4 w-4 animate-spin text-violet-300" />
+            Загружаем плеер…
+          </span>
+        </div>
+      )}
+
+      {/* ---------------- Host center play button ---------------- */}
+      {isHost && ready && !playback.playing && !needsGesture && !playbackError && !isIframe && (
+        <button
+          type="button"
+          onClick={hostPlayPause}
+          aria-label="Воспроизвести"
+          className="absolute left-1/2 top-1/2 z-30 grid h-16 w-16 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-white text-slate-950 shadow-[0_18px_50px_-12px_rgba(255,255,255,0.6)] transition-transform hover:scale-105 active:scale-95 sm:h-20 sm:w-20"
+        >
+          <Play className="ml-1 h-7 w-7 fill-current sm:h-8 sm:w-8" />
+        </button>
+      )}
+
+      {/* ---------------- Tap to watch (autoplay was blocked) ---------------- */}
+      {needsGesture && !playbackError && !isIframe && (
+        <button
+          type="button"
+          onClick={forceSync}
+          className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/65 px-6 text-center backdrop-blur-[2px]"
+        >
+          <span className="grid h-16 w-16 place-items-center rounded-full bg-gradient-to-br from-violet-500 via-fuchsia-500 to-rose-500 text-white shadow-[0_16px_40px_-12px_rgba(217,70,239,0.8)]">
+            <Play className="ml-1 h-7 w-7 fill-current" />
+          </span>
+          <span className="text-sm font-semibold text-white sm:text-base">Нажмите, чтобы смотреть вместе со всеми</span>
+          <span className="max-w-xs text-xs text-white/55">Браузер попросит разрешение на воспроизведение со звуком</span>
+        </button>
+      )}
+
+      {/* ---------------- Error overlay ---------------- */}
+      {playbackError && (
+        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 px-6 text-center backdrop-blur-sm">
+          <span className="grid h-12 w-12 place-items-center rounded-2xl bg-rose-500/15 text-rose-300">
+            <AlertCircle className="h-6 w-6" />
+          </span>
+          <p className="text-sm font-semibold text-white sm:text-base">Не удалось воспроизвести видео</p>
+          <p className="max-w-md text-xs leading-relaxed text-white/55 sm:text-sm">{playbackError}</p>
+          {isHost && reloadable ? (
+            <button
+              type="button"
+              onClick={retryPlayer}
+              className="mt-1 inline-flex items-center gap-2 rounded-xl border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-white/[0.12]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Попробовать снова
+            </button>
+          ) : (
+            <p className="text-[11px] text-white/35">Попросите хоста выбрать другое видео или перезагрузить плеер.</p>
+          )}
+        </div>
+      )}
+
+      {/* ---------------- Bottom controls ---------------- */}
+      {isIframe ? (
+        <div className="absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pb-2.5 pt-10 sm:px-4">
+          <div className="flex items-center gap-2">
+            <p className="min-w-0 flex-1 text-[11px] leading-snug text-white/60 sm:text-xs">
+              Плеер платформы. Полная синхронизация недоступна — видео у всех загружается одновременно.
+            </p>
+            {isHost && (
+              <button
+                type="button"
+                onClick={() => socket.emit('player:reload', undefined)}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.08] px-2.5 text-[11px] font-medium text-white transition-colors hover:bg-white/[0.16]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Перезагрузить у всех</span>
+                <span className="sm:hidden">Обновить</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/95 via-black/60 to-transparent px-3 pb-2 pt-12 sm:px-4 sm:pb-2.5">
+          {/* Timeline */}
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 shrink-0 text-right text-[11px] font-medium tabular-nums text-white/75 sm:w-11 sm:text-xs">
+              {isLive ? 'LIVE' : formatTime(displayedTime)}
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={totalDuration > 0 ? totalDuration : 100}
+              step={0.1}
+              value={clamp(displayedTime, 0, totalDuration > 0 ? totalDuration : 100)}
+              disabled={!canSeek}
+              onChange={(event) => handleDragStart(Number(event.target.value))}
+              onPointerUp={handleDragCommit}
+              onPointerCancel={handleDragCommit}
+              onTouchEnd={handleDragCommit}
+              onMouseUp={handleDragCommit}
+              onKeyUp={handleDragCommit}
+              onBlur={handleDragCommit}
+              aria-label="Перемотка видео"
+              className="vr-range min-w-0 flex-1 disabled:cursor-default"
+              style={{ '--vr-progress': `${seekPercent}%` } as CSSProperties}
+            />
+            <span className="w-9 shrink-0 text-[11px] font-medium tabular-nums text-white/55 sm:w-11 sm:text-xs">
+              {isLive ? '' : totalDuration > 0 ? formatTime(totalDuration) : '--:--'}
+            </span>
+          </div>
+
+          {/* Buttons */}
+          <div className="mt-1 flex items-center gap-1.5 sm:gap-2">
+            {isHost ? (
+              <button
+                type="button"
+                onClick={hostPlayPause}
+                disabled={!ready}
+                aria-label={showPlayIcon ? 'Воспроизвести' : 'Пауза'}
+                className="grid h-9 w-9 place-items-center rounded-full bg-white text-slate-950 transition-transform hover:scale-105 active:scale-95 disabled:opacity-40 sm:h-10 sm:w-10"
+              >
+                {showPlayIcon ? <Play className="ml-0.5 h-4 w-4 fill-current" /> : <Pause className="h-4 w-4 fill-current" />}
+              </button>
+            ) : (
+              <span className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] px-3 text-[11px] font-medium text-white/70">
+                <Lock className="h-3 w-3" />
+                Управляет хост
+              </span>
+            )}
+
+            {isLive && (
+              <span className="hidden items-center gap-1.5 rounded-full bg-red-500/20 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-red-100 sm:inline-flex">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-400" />
+                Прямой эфир
+              </span>
+            )}
+
+            <div className="flex-1" />
+
+            <button
+              type="button"
+              onClick={() => {
+                if (muted) {
+                  setMuted(false);
+                  if (volume === 0) setVolume(0.8);
+                } else {
+                  setMuted(true);
+                }
+              }}
+              aria-label={muted ? 'Включить звук' : 'Выключить звук'}
+              className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              {muted || volume === 0 ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                setVolume(next);
+                setMuted(next === 0);
+              }}
+              aria-label="Громкость"
+              className="vr-range hidden w-20 sm:block"
+              style={{ '--vr-progress': `${Math.round((muted ? 0 : volume) * 100)}%` } as CSSProperties}
+            />
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+              className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

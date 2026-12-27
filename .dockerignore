@@ -1,0 +1,8 @@
+node_modules
+.next
+.git
+android
+*.tsbuildinfo
+VibeRoom.apk
+preview-*.png
+*.log
