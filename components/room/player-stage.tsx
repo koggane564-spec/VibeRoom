@@ -929,7 +929,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
             playing={playerPlaying && !needsGesture}
             volume={volume}
             muted={muted}
-            controls={isHost}
+            controls={false}
             progressInterval={500}
             config={playerConfig}
             onReady={handleReady}

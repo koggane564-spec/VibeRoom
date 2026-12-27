@@ -251,12 +251,21 @@ public class MainActivity extends Activity {
                     MainActivity.this.filePathCallback.onReceiveValue(null);
                 }
                 MainActivity.this.filePathCallback = filePathCallback;
-                Intent intent;
+                Intent intent = null;
                 try {
                     intent = fileChooserParams.createIntent();
-                } catch (Exception e) {
-                    MainActivity.this.filePathCallback = null;
-                    return false;
+                } catch (Exception ignored) {
+                    intent = null;
+                }
+                if (intent == null) {
+                    intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    String[] accept = fileChooserParams.getAcceptTypes();
+                    String mime = "*/*";
+                    if (accept != null && accept.length > 0 && accept[0] != null && !accept[0].isEmpty()) {
+                        mime = accept[0];
+                    }
+                    intent.setType(mime);
                 }
                 try {
                     startActivityForResult(intent, FILE_CHOOSER_REQUEST);
