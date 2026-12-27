@@ -206,6 +206,11 @@
   border-radius: 999px;
 }
 
+@keyframes floatUp {
+  0% { transform: translateY(0) scale(1); opacity: 1; }
+  100% { transform: translateY(-240px) scale(1.5); opacity: 0; }
+}
+
 /* Embedded players should not show their own focus ring */
 .player-shell iframe,
 .player-shell video {

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import { Forward, Loader2, MessageCircle, Reply, Send, Smile, SmilePlus, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -12,8 +12,10 @@ interface ChatPanelProps {
   messages: ChatMessage[];
   selfId: string | null;
   connected: boolean;
-  onSend: (text: string, options?: { replyToId?: string; forwardId?: string }) => Promise<ActionAck>;
+  typingUsers?: string[];
+  onSend: (text: string, options?: { replyToId?: string; forwardId?: string; imageUrl?: string }) => Promise<ActionAck>;
   onReact?: (messageId: string, emoji: string) => void;
+  onTyping?: (typing: boolean) => void;
   onClose?: () => void;
   className?: string;
 }
@@ -61,13 +63,17 @@ function emojiOnly(text: string): boolean {
   }
 }
 
-export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClose, className }: ChatPanelProps) {
+export function ChatPanel({ messages, selfId, connected, typingUsers = [], onSend, onReact, onTyping, onClose, className }: ChatPanelProps) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [menu, setMenu] = useState<ActionMenuState | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const typingTimerRef = useRef<number | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const stickRef = useRef(true);
 
@@ -80,7 +86,9 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
   function handleScroll() {
     const el = scrollRef.current;
     if (!el) return;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickRef.current = distance < 90;
+    setShowScrollBtn(distance > 120);
   }
 
   function scrollToBottomSoon() {
@@ -90,7 +98,7 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
     }, 30);
   }
 
-  async function submit(textValue: string, options?: { replyToId?: string; forwardId?: string }): Promise<boolean> {
+  async function submit(textValue: string, options?: { replyToId?: string; forwardId?: string; imageUrl?: string }): Promise<boolean> {
     if (sending || !connected || !textValue) return false;
     setSending(true);
     try {
@@ -114,12 +122,48 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
     event.preventDefault();
     const value = text.trim();
     if (!value) return;
+    onTyping?.(false);
     const ok = await submit(value, replyTo ? { replyToId: replyTo.id } : undefined);
     if (ok) {
       setText('');
       setReplyTo(null);
       setEmojiOpen(false);
     }
+  }
+
+  async function handleFilePick(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setUploading(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch('/api/upload', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!data?.ok || !data.url) {
+        toast.error(data?.error || 'Не удалось загрузить файл.');
+        return;
+      }
+      const ok = await submit('', { imageUrl: data.url, replyToId: replyTo?.id });
+      if (ok) {
+        setReplyTo(null);
+      }
+    } catch {
+      toast.error('Не удалось загрузить файл.');
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function handleTextChange(value: string) {
+    setText(value);
+    if (!onTyping) return;
+    onTyping(true);
+    if (typingTimerRef.current != null) window.clearTimeout(typingTimerRef.current);
+    typingTimerRef.current = window.setTimeout(() => {
+      onTyping?.(false);
+    }, 2000);
   }
 
   async function handleForward(message: ChatMessage) {
@@ -160,7 +204,7 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
   return (
     <section
       className={cn(
-        'flex flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0b0b14]/95 text-white shadow-[0_24px_70px_-20px_rgba(0,0,0,0.9)] backdrop-blur-xl',
+        'relative flex flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0b0b14]/95 text-white shadow-[0_24px_70px_-20px_rgba(0,0,0,0.9)] backdrop-blur-xl',
         className,
       )}
     >
@@ -280,7 +324,12 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
                       <span className="line-clamp-2 block break-words text-[11px] opacity-80">{message.replyTo.text}</span>
                     </button>
                   )}
-                  {message.text}
+                  {message.imageUrl && (
+                    <a href={message.imageUrl} target="_blank" rel="noreferrer" className="mt-1 block overflow-hidden rounded-xl">
+                      <img src={message.imageUrl} alt="изображение" className="max-h-64 w-full object-cover" loading="lazy" />
+                    </a>
+                  )}
+                  {message.text && <span className={cn(big && 'text-[26px] leading-tight')}>{message.text}</span>}
                 </div>
 
                 {/* Reactions on the message */}
@@ -373,7 +422,36 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
         })}
         {/* Spacer so the last message's toolbar is not hidden under the input */}
         <div data-message-id="" className="h-1" />
+
+        {typingUsers.length > 0 && (
+          <div className="flex items-center gap-2 py-1 text-[11px] text-white/40">
+            <span className="flex gap-0.5">
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-white/40 [animation-delay:-0.3s]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-white/40 [animation-delay:-0.15s]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-white/40" />
+            </span>
+            {typingUsers.join(', ')} печатает…
+          </div>
+        )}
       </div>
+
+      {showScrollBtn && (
+        <button
+          type="button"
+          onClick={() => {
+            const el = scrollRef.current;
+            if (el) {
+              el.scrollTop = el.scrollHeight;
+              stickRef.current = true;
+              setShowScrollBtn(false);
+            }
+          }}
+          aria-label="Вниз"
+          className="absolute bottom-3 right-3 grid h-8 w-8 place-items-center rounded-full border border-white/10 bg-[#15151f]/95 text-white/70 shadow-lg backdrop-blur hover:text-white"
+        >
+          ↓
+        </button>
+      )}
 
       <form onSubmit={handleFormSubmit} className="relative shrink-0 border-t border-white/[0.06] p-3">
         {replyPreview && (
@@ -418,6 +496,27 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
         )}
 
         <div className="flex items-center gap-1.5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={handleFilePick}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={!connected || uploading}
+            aria-label="Отправить фото или картинку"
+            title="Фото / картинка"
+            className={cn(
+              'grid h-10 w-9 shrink-0 place-items-center rounded-xl transition-colors',
+              uploading ? 'text-fuchsia-200' : 'text-white/50 hover:bg-white/10 hover:text-white',
+            )}
+          >
+            {uploading ? <Loader2 className="h-5 w-5 animate-spin" /> : <span className="text-lg">📷</span>}
+          </button>
           <button
             type="button"
             onClick={() => setEmojiOpen((value) => !value)}
@@ -433,7 +532,7 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
           <Input
             ref={inputRef}
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => handleTextChange(event.target.value)}
             placeholder={connected ? (replyTo ? 'Ваш ответ…' : 'Сообщение…') : 'Нет соединения…'}
             maxLength={400}
             disabled={!connected}
@@ -446,7 +545,7 @@ export function ChatPanel({ messages, selfId, connected, onSend, onReact, onClos
             type="submit"
             variant="brand"
             size="icon"
-            disabled={!connected || sending || !text.trim()}
+            disabled={!connected || sending || uploading || !text.trim()}
             aria-label="Отправить сообщение"
             className="h-10 w-10 shrink-0 rounded-xl"
           >

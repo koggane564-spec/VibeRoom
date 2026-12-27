@@ -7,10 +7,14 @@ import {
   Loader2,
   Lock,
   Maximize,
+  Maximize2,
   Minimize,
+  PictureInPicture2,
   Pause,
   Play,
   RefreshCw,
+  SmilePlus,
+  Subtitles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -30,6 +34,8 @@ interface PlayerStageProps {
   hostOnline: boolean;
   /** Incremented by the room after a reconnect, so the player re-syncs once. */
   syncSignal?: number;
+  /** Floating emoji reactions to render over the video. */
+  floatingReactions?: { id: string; emoji: string }[];
 }
 
 function clampToDuration(value: number, duration: number | null | undefined): number {
@@ -45,7 +51,7 @@ function resolveEmbedSrc(url: string | undefined, hostname: string): string {
   return url.replace(/__PARENT__/g, encodeURIComponent(hostname || 'localhost'));
 }
 
-export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, syncSignal = 0 }: PlayerStageProps) {
+export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, syncSignal = 0, floatingReactions = [] }: PlayerStageProps) {
   const socket = getSocket();
   const isLive = Boolean(video.isLive);
   const isDirect = video.kind === 'direct';
@@ -68,6 +74,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
   const [retryKey, setRetryKey] = useState(0);
   const [dragValue, setDragValue] = useState<number | null>(null);
   const [seeking, setSeeking] = useState(false);
+  const [reactionOpen, setReactionOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [, setTick] = useState(0);
 
@@ -354,6 +361,21 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
       el.muted = muted;
     }
   }, [volume, muted, ready, isDirect]);
+
+  // Subtitles (captions) follow the shared playback state for direct videos.
+  useEffect(() => {
+    if (!isDirect) return;
+    const el = nativeVideoRef.current;
+    if (!el || !el.textTracks) return;
+    const mode = playback.subtitles ? 'showing' : 'hidden';
+    for (let i = 0; i < el.textTracks.length; i += 1) {
+      try {
+        el.textTracks[i].mode = mode;
+      } catch {
+        // ignore
+      }
+    }
+  }, [isDirect, playback.subtitles, ready]);
 
   // Apply every authoritative playback state change.
   useEffect(() => {
@@ -671,6 +693,25 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
     if (playbackRef.current.playing && !needsGestureRef.current) revealControls(true);
   }
 
+  async function togglePictureInPicture() {
+    const el = nativeVideoRef.current as any;
+    if (!el) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (el.requestPictureInPicture) {
+        await el.requestPictureInPicture();
+      }
+    } catch {
+      // PiP may be blocked; ignore.
+    }
+  }
+
+  function emitReaction(emoji: string) {
+    setReactionOpen(false);
+    socket.emit('player:reaction', { emoji });
+  }
+
   async function toggleFullscreen() {
     const el = containerRef.current as any;
     if (!el) return;
@@ -793,6 +834,8 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         modestbranding: 1,
         playsinline: 1,
         iv_load_policy: 3,
+        cc_load_policy: playback.subtitles ? 1 : 0,
+        cc_lang_pref: 'ru',
       },
     },
     vimeo: { playerVars: { playsinline: 1 } },
@@ -986,6 +1029,19 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         </div>
       )}
 
+      {/* ---------------- Floating reactions ---------------- */}
+      <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
+        {floatingReactions.map((burst) => (
+          <span
+            key={burst.id}
+            className="absolute bottom-16 left-1/2 -translate-x-1/2 animate-[floatUp_2.2s_ease-out_forwards] text-4xl drop-shadow-lg"
+            style={{ left: `${30 + Math.random() * 40}%` }}
+          >
+            {burst.emoji}
+          </span>
+        ))}
+      </div>
+
       {/* ---------------- Bottom controls ---------------- */}
       {isIframe ? (
         <div className="absolute inset-x-0 bottom-0 z-40 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pb-2.5 pt-10 sm:px-4">
@@ -1123,6 +1179,43 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
               style={{ '--vr-progress': `${Math.round((muted ? 0 : volume) * 100)}%` } as CSSProperties}
             />
 
+            {isHost && (
+              <button
+                type="button"
+                onClick={() => socket.emit('player:subtitles', { enabled: !playback.subtitles })}
+                aria-label={playback.subtitles ? 'Выключить субтитры' : 'Включить субтитры'}
+                title={playback.subtitles ? 'Субтитры вкл' : 'Субтитры выкл'}
+                className={cn(
+                  'grid h-9 w-9 place-items-center rounded-lg transition-colors hover:bg-white/10',
+                  playback.subtitles ? 'text-fuchsia-200' : 'text-white/80 hover:text-white',
+                )}
+              >
+                <Subtitles className="h-4 w-4" />
+              </button>
+            )}
+
+            {isDirect && (
+              <button
+                type="button"
+                onClick={() => void togglePictureInPicture()}
+                aria-label="Картинка в картинке"
+                title="Картинка в картинке"
+                className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <PictureInPicture2 className="h-4 w-4" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setReactionOpen((value) => !value)}
+              aria-label="Реакция на видео"
+              title="Реакция"
+              className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              <SmilePlus className="h-4 w-4" />
+            </button>
+
             <button
               type="button"
               onClick={toggleFullscreen}
@@ -1132,6 +1225,21 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
               {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
             </button>
           </div>
+
+          {reactionOpen && (
+            <div className="absolute bottom-14 right-3 z-50 flex flex-wrap gap-1 rounded-2xl border border-white/10 bg-[#15151f]/95 p-1.5 shadow-lg backdrop-blur sm:right-4">
+              {['❤️', '😂', '😮', '🔥', '👏', '🎉', '😍', '🤔'].map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => emitReaction(emoji)}
+                  className="grid h-8 w-8 place-items-center rounded-xl text-[18px] transition-transform hover:scale-110 hover:bg-white/10 active:scale-95"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

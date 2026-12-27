@@ -42,6 +42,7 @@ interface Room {
   hostGraceTimer: ReturnType<typeof setTimeout> | null;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
   removalTimers: Map<string, ReturnType<typeof setTimeout>>;
+  voiceMembers: Set<string>;
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -134,7 +135,7 @@ function systemAll(room: Room, text: string) {
 /** Atomically update playback state and return the payload to broadcast. */
 function commitPlayback(
   room: Room,
-  patch: Partial<Pick<PlaybackState, 'playing' | 'position' | 'rate'>>,
+  patch: Partial<Pick<PlaybackState, 'playing' | 'position' | 'rate' | 'subtitles'>>,
 ): { playback: PlaybackState; serverTime: number } {
   const now = Date.now();
   const playback: PlaybackState = {
@@ -434,6 +435,7 @@ export function attachSocketServer(httpServer: HttpServer): IO {
           hostGraceTimer: null,
           cleanupTimer: null,
           removalTimers: new Map(),
+          voiceMembers: new Set(),
         };
         const member = createMember(room, payload?.name, socket.id);
         room.hostId = member.id;
@@ -721,8 +723,9 @@ export function attachSocketServer(httpServer: HttpServer): IO {
         .trim()
         .slice(0, 400);
       // A forwarded message repeats the source text; no new text is required.
+      const imageUrl = typeof payload?.imageUrl === 'string' && payload.imageUrl.startsWith('/api/uploads/') ? payload.imageUrl : undefined;
       if (forwardSource) text = forwardSource.text;
-      if (!text) {
+      if (!text && !imageUrl) {
         done({ ok: false, error: 'Сообщение пустое.', code: 'EMPTY_MESSAGE' });
         return;
       }
@@ -734,6 +737,7 @@ export function attachSocketServer(httpServer: HttpServer): IO {
         color: member.color,
         text,
         at: Date.now(),
+        imageUrl,
       };
       if (forwardSource) {
         message.forwardedFrom = forwardSource.name || 'Гость';
@@ -787,7 +791,106 @@ export function attachSocketServer(httpServer: HttpServer): IO {
       if (typeof ack === 'function') ack({ ok: true });
     });
 
-    socket.on('disconnect', () => handleDisconnect(socket));
+    // ---- Typing indicator -------------------------------------------------
+    socket.on('chat:typing', (payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) return;
+      const typing = Boolean(payload?.typing);
+      io.to(ctx.room.code).emit('room:chat:typing', {
+        userId: ctx.member.id,
+        name: ctx.member.name,
+        typing,
+      });
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+
+    // ---- Video reactions (floating emoji) ---------------------------------
+    socket.on('player:reaction', (payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) {
+        fail(ack, 'Вы не в комнате.', 'NOT_IN_ROOM');
+        return;
+      }
+      const emoji = String(payload?.emoji ?? '').slice(0, 8);
+      if (!emoji) {
+        fail(ack, 'Пустая реакция.', 'EMPTY');
+        return;
+      }
+      if (!checkRateLimit(`vreact:${ctx.member.id}`, 20, 5000)) {
+        fail(ack, 'Слишком много реакций.', 'RATE_LIMITED');
+        return;
+      }
+      io.to(ctx.room.code).emit('player:reaction', {
+        emoji,
+        userId: ctx.member.id,
+        name: ctx.member.name,
+        at: Date.now(),
+      });
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+
+    // ---- Subtitles toggle (host only) -------------------------------------
+    socket.on('player:subtitles', (payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) {
+        fail(ack, 'Вы не в комнате.', 'NOT_IN_ROOM');
+        return;
+      }
+      if (ctx.room.hostId !== ctx.member.id) {
+        fail(ack, 'Только хост может менять субтитры.', 'NOT_HOST');
+        return;
+      }
+      const enabled = Boolean(payload?.enabled);
+      const result = commitPlayback(ctx.room, { subtitles: enabled });
+      broadcastPlayback(ctx.room, result);
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+
+    // ---- Voice chat signalling (relay) ------------------------------------
+    socket.on('voice:join', (_payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) {
+        fail(ack, 'Вы не в комнате.', 'NOT_IN_ROOM');
+        return;
+      }
+      ctx.room.voiceMembers.add(ctx.member.id);
+      io.to(ctx.room.code).emit('room:voice', { users: [...ctx.room.voiceMembers] });
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+    socket.on('voice:leave', (_payload, ack) => {
+      const ctx = getCtx(socket);
+      if (!ctx) {
+        if (typeof ack === 'function') ack({ ok: true });
+        return;
+      }
+      ctx.room.voiceMembers.delete(ctx.member.id);
+      io.to(ctx.room.code).emit('room:voice', { users: [...ctx.room.voiceMembers] });
+      if (typeof ack === 'function') ack({ ok: true });
+    });
+    const relay = (event: 'voice:offer' | 'voice:answer' | 'voice:ice') => (payload: any) => {
+      const ctx = getCtx(socket);
+      if (!ctx) return;
+      const targetId = String(payload?.to || '');
+      const target = ctx.room.members.get(targetId);
+      if (!target || !target.socketId || !target.connected) return;
+      io.to(target.socketId).emit(event as any, {
+        from: ctx.member.id,
+        sdp: payload?.sdp,
+        candidate: payload?.candidate,
+      });
+    };
+    socket.on('voice:offer', relay('voice:offer'));
+    socket.on('voice:answer', relay('voice:answer'));
+    socket.on('voice:ice', relay('voice:ice'));
+
+    socket.on('disconnect', () => {
+      const ctx = getCtx(socket);
+      if (ctx) {
+        ctx.room.voiceMembers.delete(ctx.member.id);
+        io.to(ctx.room.code).emit('room:voice', { users: [...ctx.room.voiceMembers] });
+      }
+      handleDisconnect(socket);
+    });
   });
 
   // Periodically drop stale, empty rooms that were left behind.

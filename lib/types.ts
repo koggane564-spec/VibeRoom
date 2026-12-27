@@ -52,6 +52,8 @@ export interface PlaybackState {
   rate: number;
   /** Increments on every playback state change. */
   revision: number;
+  /** Whether subtitles/captions are shown. */
+  subtitles?: boolean;
 }
 
 export interface PublicUser {
@@ -81,6 +83,8 @@ export interface ChatMessage {
   forwardedFrom?: string;
   /** Emoji → ids of members who reacted. */
   reactions?: Record<string, string[]>;
+  /** Uploaded image URL (served by /api/uploads). */
+  imageUrl?: string;
 }
 
 export interface RoomState {
@@ -105,7 +109,13 @@ export interface ServerToClientEvents {
   'room:playback': (payload: { playback: PlaybackState; serverTime: number }) => void;
   'room:chat': (message: ChatMessage) => void;
   'room:chat:update': (message: ChatMessage) => void;
+  'room:chat:typing': (payload: { userId: string; name: string; typing: boolean }) => void;
+  'room:voice': (payload: { users: string[] }) => void;
+  'voice:offer': (payload: { from: string; sdp: any }) => void;
+  'voice:answer': (payload: { from: string; sdp: any }) => void;
+  'voice:ice': (payload: { from: string; candidate: any }) => void;
   'room:error': (payload: { message: string; code?: string }) => void;
+  'player:reaction': (payload: { emoji: string; userId: string; name: string; at: number }) => void;
 }
 
 export interface ClientToServerEvents {
@@ -121,10 +131,18 @@ export interface ClientToServerEvents {
   'player:ended': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
   'player:reload': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
   'chat:send': (
-    payload: { text: string; replyToId?: string; forwardId?: string },
+    payload: { text: string; replyToId?: string; forwardId?: string; imageUrl?: string },
     ack: (res: ActionAck) => void,
   ) => void;
   'chat:react': (payload: { messageId: string; emoji: string }, ack?: (res: ActionAck) => void) => void;
+  'chat:typing': (payload: { typing: boolean }, ack?: (res: ActionAck) => void) => void;
+  'player:reaction': (payload: { emoji: string }, ack?: (res: ActionAck) => void) => void;
+  'player:subtitles': (payload: { enabled: boolean }, ack?: (res: ActionAck) => void) => void;
+  'voice:join': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
+  'voice:leave': (payload: Record<string, never> | undefined, ack?: (res: ActionAck) => void) => void;
+  'voice:offer': (payload: { to: string; sdp: any }, ack?: (res: ActionAck) => void) => void;
+  'voice:answer': (payload: { to: string; sdp: any }, ack?: (res: ActionAck) => void) => void;
+  'voice:ice': (payload: { to: string; candidate: any }, ack?: (res: ActionAck) => void) => void;
 }
 
 export interface SocketData {

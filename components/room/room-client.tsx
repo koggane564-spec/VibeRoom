@@ -31,6 +31,7 @@ import { PlaylistPanel } from '@/components/room/playlist-panel';
 import { VideoLoader } from '@/components/room/video-loader';
 import { SOURCE_STYLE, sourceLabel } from '@/lib/platforms';
 import { connectSocket, getSocket, type AppSocket } from '@/lib/socket-client';
+import { useVoiceChat } from '@/lib/use-voice-chat';
 import { cn, copyText, loadNickname, saveNickname } from '@/lib/utils';
 import type { ActionAck, ChatMessage, JoinAck, RoomState } from '@/lib/types';
 
@@ -89,6 +90,11 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
   const [unread, setUnread] = useState(0);
   const [addOpen, setAddOpen] = useState(false);
   const [syncSignal, setSyncSignal] = useState(0);
+  const [voiceUsers, setVoiceUsers] = useState<string[]>([]);
+  const [typingUsers, setTypingUsers] = useState<string[]>([]);
+  const [floatingReactions, setFloatingReactions] = useState<{ id: string; emoji: string }[]>([]);
+
+  const voice = useVoiceChat(socketRef.current, selfId, voiceUsers);
   const seenMessagesRef = useRef<number | null>(null);
 
   // ---------------------------------------------------------------------
@@ -323,6 +329,29 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
       setRoom((prev) => (prev ? { ...prev, playback: payload.playback } : prev));
       setClock(payload.serverTime);
     };
+    const onTyping = (payload: { userId: string; name: string; typing: boolean }) => {
+      setTypingUsers((prev) => {
+        const without = prev.filter((name) => name !== payload.name);
+        return payload.typing ? [...without, payload.name] : without;
+      });
+      // Clear typing indicator after a few seconds of silence.
+      if (payload.typing) {
+        window.setTimeout(() => {
+          setTypingUsers((prev) => prev.filter((name) => name !== payload.name));
+        }, 4000);
+      }
+    };
+    const onPlayerReaction = (payload: { emoji: string; userId: string; name: string; at: number }) => {
+      const burst = { id: `${payload.userId}-${payload.at}`, emoji: payload.emoji };
+      setFloatingReactions((prev) => [...prev, burst]);
+      window.setTimeout(() => {
+        setFloatingReactions((prev) => prev.filter((item) => item.id !== burst.id));
+      }, 2200);
+    };
+    const onVoice = (payload: { users: string[] }) => {
+      setVoiceUsers(payload.users || []);
+    };
+
     const onChat = (message: ChatMessage) => {
       setRoom((prev) => {
         if (!prev) return prev;
@@ -358,6 +387,9 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     s.on('room:playback', onPlayback);
     s.on('room:chat', onChat);
     s.on('room:chat:update', onChatUpdate);
+    s.on('room:chat:typing', onTyping);
+    s.on('player:reaction', onPlayerReaction);
+    s.on('room:voice', onVoice);
     s.on('room:error', onRoomError);
 
     setConnected(s.connected);
@@ -376,6 +408,9 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
       s.off('room:playback', onPlayback);
       s.off('room:chat', onChat);
       s.off('room:chat:update', onChatUpdate);
+      s.off('room:chat:typing', onTyping);
+      s.off('player:reaction', onPlayerReaction);
+      s.off('room:voice', onVoice);
       s.off('room:error', onRoomError);
       try {
         s.disconnect();
@@ -454,7 +489,10 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     });
   }
 
-  async function sendChat(text: string, options?: { replyToId?: string; forwardId?: string }): Promise<ActionAck> {
+  async function sendChat(
+    text: string,
+    options?: { replyToId?: string; forwardId?: string; imageUrl?: string },
+  ): Promise<ActionAck> {
     const s = socketRef.current;
     if (!s || !s.connected) return { ok: false, error: 'Нет соединения с сервером.' };
     return new Promise((resolve) => {
@@ -464,6 +502,12 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
         resolve(res);
       });
     });
+  }
+
+  function sendTyping(typing: boolean) {
+    const s = socketRef.current;
+    if (!s || !s.connected) return;
+    s.emit('chat:typing', { typing });
   }
 
   function reactToMessage(messageId: string, emoji: string) {
@@ -541,6 +585,29 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
     }
     void joinWithName(name);
   }
+
+  // Wake Lock: keep the screen on while a video is playing.
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    let lock: any = null;
+    async function acquire() {
+      if (!room?.playback.playing) return;
+      try {
+        lock = await (navigator as any).wakeLock.request('screen');
+      } catch {
+        lock = null;
+      }
+    }
+    if (room?.playback.playing) void acquire();
+    return () => {
+      try {
+        lock?.release?.();
+      } catch {
+        // ignore
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room?.playback.playing]);
 
   // ---------------------------------------------------------------------
   // Non-room screens
@@ -747,6 +814,24 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
           )}
 
           <div className="ml-auto flex items-center gap-1.5 sm:gap-2.5">
+            <button
+              type="button"
+              onClick={() => void voice.toggle()}
+              disabled={voice.loading}
+              title={voice.enabled ? 'Выключить микрофон' : 'Включить голосовой чат'}
+              aria-label={voice.enabled ? 'Выключить микрофон' : 'Включить голосовой чат'}
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors',
+                voice.enabled
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                  : 'border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/[0.08]',
+                voice.loading && 'opacity-60',
+              )}
+            >
+              {voice.loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : voice.enabled ? '🎙️' : '🎤'}
+              {voiceUsers.length > 0 && <span className="tabular-nums">{voiceUsers.length}</span>}
+            </button>
+            {voice.error && <span className="hidden text-[10px] text-rose-300 sm:inline">{voice.error}</span>}
             <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-2.5 text-xs text-white/65">
               <Users className="h-3.5 w-3.5" />
               {room.users.length}
@@ -796,6 +881,7 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               isHost={isHost}
               hostOnline={hostOnline}
               syncSignal={syncSignal}
+              floatingReactions={floatingReactions}
             />
           ) : (
             <div className="relative flex min-h-[340px] flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-[radial-gradient(120%_120%_at_15%_0%,#1c1238_0%,#0d0a19_48%,#210d1d_100%)] p-5 text-center shadow-card sm:min-h-[420px] sm:p-8">
@@ -882,8 +968,10 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
               messages={room.messages}
               selfId={selfId}
               connected={connected}
+              typingUsers={typingUsers}
               onSend={sendChat}
               onReact={reactToMessage}
+              onTyping={sendTyping}
               onClose={() => setChatOpen(false)}
               className="h-full"
             />
@@ -906,6 +994,15 @@ export function RoomClient({ initialCode }: { initialCode: string }) {
           )}
         </button>
       )}
+
+      {/* Remote voice chat audio */}
+      <div className="hidden" aria-hidden="true">
+        {voice.remoteStreams.map((item) => (
+          <audio key={item.id} autoPlay playsInline ref={(el) => {
+            if (el) el.srcObject = item.stream;
+          }} />
+        ))}
+      </div>
 
       {addOpen && (
         <div
