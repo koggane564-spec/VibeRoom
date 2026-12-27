@@ -538,32 +538,8 @@ async function extractYouTubeSingle(rawUrl: string, videoId?: string): Promise<V
   } catch (error) {
     lastError = error;
   }
-  // Last resort: fall back to YouTube's embed so the video still plays.
-  // The frontend hides YouTube's controls and overlays our own UI.
-  try {
-    const oembed = await fetchJson(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`,
-      7000,
-    );
-    let title = cleanTitle(oembed?.title, '');
-    let author: string | null = typeof oembed?.author_name === 'string' ? oembed.author_name : null;
-    let thumbnail: string | null = typeof oembed?.thumbnail_url === 'string' ? oembed.thumbnail_url : null;
-    let duration: number | null = num(oembed?.duration);
-    return makeVideo({
-      webpageUrl: rawUrl,
-      source: 'youtube',
-      kind: 'embed',
-      player: 'youtube',
-      playerUrl: watchUrl,
-      title: title || 'Видео на YouTube',
-      author,
-      thumbnail: thumbnail || `https://i.ytimg.com/vi/${parsedId}/hqdefault.jpg`,
-      duration,
-      controllable: true,
-    });
-  } catch {
-    throw toExtractError(lastError);
-  }
+  // DEBUG: throw the raw error so we can see why direct extraction failed.
+  throw toExtractError(lastError);
 }
 
 async function extractYouTubePlaylist(
