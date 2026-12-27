@@ -88,6 +88,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
   const draggingSeekRef = useRef(false);
   const controlsTimerRef = useRef<number | null>(null);
   const playingRef = useRef(playback.playing);
+  const lastHostSyncRef = useRef(0);
 
   // Latest values for callbacks and timers.
   const clockOffsetRef = useRef(clockOffset);
@@ -151,7 +152,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
     const state = playbackRef.current;
     const target = clampHere(targetNow());
     const local = el.currentTime || 0;
-    if (Math.abs(local - target) > 0.6) {
+    if (Math.abs(local - target) > 0.35) {
       markApplying(900);
       try {
         el.currentTime = target;
@@ -188,7 +189,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
     } catch {
       // ignore
     }
-    if (Math.abs(local - target) > 0.7) {
+    if (Math.abs(local - target) > 0.4) {
       markApplying(1200);
       try {
         player.seekTo(target, 'seconds');
@@ -429,9 +430,15 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
 
       if (isHostRef.current) {
         const local = getLocalTime();
-        if (Number.isFinite(local) && Math.abs(local - target) > 1.8) {
-          markApplying(450);
-          socket.emit('player:seek', { position: Math.max(0, local) });
+        if (Number.isFinite(local)) {
+          const drift = Math.abs(local - target);
+          // Periodically re-anchor the shared timeline to the host's real position.
+          const now = Date.now();
+          if (drift > 1.0 || now - lastHostSyncRef.current > 5000) {
+            lastHostSyncRef.current = now;
+            markApplying(450);
+            socket.emit('player:seek', { position: Math.max(0, local) });
+          }
         }
         return;
       }
@@ -440,7 +447,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         const el = nativeVideoRef.current;
         if (!el) return;
         const local = el.currentTime || 0;
-        if (Math.abs(local - target) > 0.9) {
+        if (Math.abs(local - target) > 0.45) {
           markApplying(650);
           try {
             el.currentTime = clampHere(target);
@@ -457,7 +464,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         const player = playerRef.current;
         if (!player) return;
         const local = getLocalTime();
-        if (Number.isFinite(local) && Math.abs(local - target) > 1.1) {
+        if (Number.isFinite(local) && Math.abs(local - target) > 0.6) {
           markApplying(1300);
           try {
             player.seekTo(clampHere(target), 'seconds');
@@ -469,7 +476,7 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
           // The autoplay-block timer will show the overlay if playback never starts.
         }
       }
-    }, 500);
+    }, 350);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playback.playing, ready, isIframe, isDirect, isEmbed, needsGesture]);
