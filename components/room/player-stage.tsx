@@ -85,11 +85,24 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
   const [seeking, setSeeking] = useState(false);
   const [reactionOpen, setReactionOpen] = useState(false);
   const [fullscreenChatOpen, setFullscreenChatOpen] = useState(false);
+  const [fsText, setFsText] = useState('');
+  const [chatUnread, setChatUnread] = useState(0);
+  const lastChatCountRef = useRef(chatMessages?.length ?? 0);
   const [controlsVisible, setControlsVisible] = useState(true);
 
   useEffect(() => {
     if (!isFullscreen) setFullscreenChatOpen(false);
   }, [isFullscreen]);
+
+  useEffect(() => {
+    const count = chatMessages?.length ?? 0;
+    if (fullscreenChatOpen) {
+      lastChatCountRef.current = count;
+      setChatUnread(0);
+    } else if (count > lastChatCountRef.current) {
+      setChatUnread(count - lastChatCountRef.current);
+    }
+  }, [chatMessages?.length, fullscreenChatOpen]);
   const [, setTick] = useState(0);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1063,20 +1076,55 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
         ))}
       </div>
 
-      {/* ---------------- Fullscreen chat overlay ---------------- */}
+      {/* ---------------- Fullscreen chat overlay (compact, transparent) ---------------- */}
       {isFullscreen && fullscreenChatOpen && onChatSend && chatMessages && (
-        <div className="absolute inset-y-4 right-4 z-50 w-[320px] max-w-[calc(100%-2rem)] overflow-hidden rounded-2xl border border-white/10 bg-[#0b0b14]/95 shadow-2xl backdrop-blur-xl">
-          <ChatPanel
-            messages={chatMessages}
-            selfId={chatSelfId ?? null}
-            connected={chatConnected ?? false}
-            typingUsers={chatTypingUsers ?? []}
-            onSend={onChatSend}
-            onReact={onChatReact}
-            onTyping={onChatTyping}
-            onClose={() => setFullscreenChatOpen(false)}
-            className="h-full"
-          />
+        <div className="absolute bottom-16 right-4 z-50 flex w-60 max-h-[42%] flex-col gap-1 rounded-xl bg-black/35 p-2 text-xs text-white shadow-lg backdrop-blur-sm">
+          <div className="flex-1 space-y-1 overflow-y-auto pr-1">
+            {chatMessages.slice(-10).map((message) => (
+              <div key={message.id} className="leading-snug">
+                {message.kind === 'system' ? (
+                  <span className="text-white/50">{message.text}</span>
+                ) : (
+                  <>
+                    <span style={{ color: message.color || '#c4b5fd' }} className="font-semibold">
+                      {message.name}:
+                    </span>{' '}
+                    <span className="text-white/90">{message.text || (message.imageUrl ? '📷' : '')}</span>
+                  </>
+                )}
+              </div>
+            ))}
+            {chatMessages.length === 0 && <span className="text-white/40">Пока тихо…</span>}
+          </div>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              const value = fsText.trim();
+              if (!value) return;
+              void onChatSend(value);
+              setFsText('');
+              onChatTyping?.(false);
+            }}
+            className="flex items-center gap-1"
+          >
+            <input
+              value={fsText}
+              onChange={(event) => {
+                setFsText(event.target.value);
+                onChatTyping?.(true);
+              }}
+              placeholder="Сообщение…"
+              maxLength={400}
+              className="h-7 min-w-0 flex-1 rounded-md border border-white/15 bg-black/40 px-2 text-[11px] text-white placeholder:text-white/40 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!fsText.trim()}
+              className="grid h-7 w-7 place-items-center rounded-md bg-white/20 text-white transition-colors hover:bg-white/30 disabled:opacity-40"
+            >
+              ➤
+            </button>
+          </form>
         </div>
       )}
 
@@ -1104,9 +1152,14 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
                 onClick={() => setFullscreenChatOpen((value) => !value)}
                 aria-label="Открыть чат"
                 title="Чат"
-                className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                className="relative grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
               >
                 💬
+                {chatUnread > 0 && !fullscreenChatOpen && (
+                  <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                    {chatUnread > 9 ? '9+' : chatUnread}
+                  </span>
+                )}
               </button>
             )}
 
@@ -1272,9 +1325,14 @@ export function PlayerStage({ video, playback, clockOffset, isHost, hostOnline, 
                 onClick={() => setFullscreenChatOpen((value) => !value)}
                 aria-label="Открыть чат"
                 title="Чат"
-                className="grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                className="relative grid h-9 w-9 place-items-center rounded-lg text-white/80 transition-colors hover:bg-white/10 hover:text-white"
               >
                 💬
+                {chatUnread > 0 && !fullscreenChatOpen && (
+                  <span className="absolute -right-1 -top-1 grid h-4 min-w-4 place-items-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                    {chatUnread > 9 ? '9+' : chatUnread}
+                  </span>
+                )}
               </button>
             )}
 
